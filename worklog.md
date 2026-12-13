@@ -1,5 +1,16 @@
 # 📋 项目开发日志 (Worklog)
 
+## 2026-12-13 (v1.5.2) - 修复大模型精修批次返回空内容导致整体回退的问题
+
+* **问题**：接入智谱 GLM（bigmodel.cn）时第 3 批返回 HTTP 200 但 `content` 为空，`json.loads("")` 抛 `Expecting value: line 1 column 1 (char 0)`，且外层 `except` 把前两批已成功的结果一并丢弃、整篇退回本地断句。
+* **根因**：思考型模型（GLM/o 系）的推理 token 计入 `max_tokens` 预算；批次大时思考烧光 8192 预算，正文 JSON 未及输出即被截断（`finish_reason=length`）。
+* **修复 1（省 token，治本）**：检测到 bigmodel.cn/zhipu 端点时自动附加 `extra_body={"thinking": {"type": "disabled"}}` 关闭深度思考——字幕对齐是机械任务，无需思考，且显著提速。
+* **修复 2（自动重试）**：`content` 为空时打印 `finish_reason` 与思考字数并自动翻倍 token 预算重试一次（8192→16384→32768，可用 `LLM_MAX_TOKENS` 环境变量调基准）。
+* **修复 3（批次级降级）**：失败批次仅该批回退本地规则断句，其余批次的大模型结果全部保留；全部批次失败才整体返回 None 走本地断句。时间轴始终由本地从词元回填，混合模式下同步精度不受影响。
+* **附带健壮化 (`parse_llm_json_safe`)**：空内容/无 JSON 时抛出含响应预览的可诊断错误；思考标签剥除后无 JSON 时自动回退到原文（含思考区）从最后一个 `{` 向前扫描解析，兼容「JSON 吐在思考区内」与思考区含杂乱大括号的模型行为。
+
+---
+
 ## 2026-12-13 (v1.5.1) - 开源整理：GitHub 发布准备
 
 * 添加 `LICENSE`（MIT, Copyright fei）、`.gitignore`（排除 `.env` / `.DS_Store` / Python 缓存）与 `.env.example` 配置模板（真实 `.env` 含密钥，仅本地保留，永不上传）。

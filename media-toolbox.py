@@ -737,15 +737,32 @@ def group_tokens_by_rules(
 
 
 def parse_llm_json_safe(raw_text: str) -> dict:
-    """兼容推理模型 <think> 标签与 Markdown 代码块的稳健 JSON 解析"""
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+    """兼容推理模型思考标签与 Markdown 代码块的稳健 JSON 解析（空/无 JSON 时给出可诊断错误）"""
+    raw = raw_text or ""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
     if fence:
         cleaned = fence.group(1)
     else:
         s, e = cleaned.find("{"), cleaned.rfind("}")
-        if s != -1 and e > s:
-            cleaned = cleaned[s : e + 1]
+        if s == -1 or e <= s:
+            # 回退：部分模型把 JSON 直接吐在思考区里；思考区可能含杂乱大括号，
+            # 故从最后一个 "{" 向前逐个尝试，取首个能完整解析的对象（答案通常在末尾）
+            re_ = raw.rfind("}")
+            parsed_obj = None
+            pos = raw.rfind("{")
+            while pos != -1 and re_ > pos:
+                try:
+                    parsed_obj = json.loads(raw[pos:re_ + 1])
+                    break
+                except json.JSONDecodeError:
+                    pos = raw.rfind("{", 0, pos)
+            if parsed_obj is not None:
+                return parsed_obj
+            preview = cleaned[:120].replace("\n", "\\n")
+            raise ValueError(f"响应中未找到 JSON 对象（前120字符: {preview!r}）")
+        else:
+            cleaned = cleaned[s:e + 1]
     return json.loads(cleaned)
 
 
@@ -824,25 +841,37 @@ def refine_captions_with_llm(
     token_map = {t["id"]: t for t in tokens}
     refined_captions: List[dict] = []
 
+    # token 预算：默认 8192；思考型模型（GLM/o系）的推理 token 计入预算，可按需调大
+    max_tokens_budget = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+    # 智谱 bigmodel 端点默认开启深度思考，字幕对齐是机械任务，关闭思考可避免推理烧光预算且大幅提速
+    extra_body: dict = {}
+    if "bigmodel.cn" in base_url or "zhipu" in base_url.lower():
+        extra_body = {"thinking": {"type": "disabled"}}
+
     task_desc = "歌词对齐与纠偏" if is_song_mode else "语义断句与错字纠偏"
     print(f"🤖 正在调用大模型 ({model_name}) 进行{task_desc}（共 {len(batches)} 批）...")
 
-    try:
-        for b_idx, batch in enumerate(batches, 1):
-            payload = {
-                "tokens": [
-                    {
-                        "id": t["id"],
-                        "word": t["word"],
-                        "gap_before_ms": max(0, t["start"] - token_map[t["id"] - 1]["end"]) if t["id"] > 0 else 0,
-                    }
-                    for t in batch
-                ]
-            }
-            user_msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    batch_ok = 0
+    for b_idx, batch in enumerate(batches, 1):
+        payload = {
+            "tokens": [
+                {
+                    "id": t["id"],
+                    "word": t["word"],
+                    "gap_before_ms": max(0, t["start"] - token_map[t["id"] - 1]["end"]) if t["id"] > 0 else 0,
+                }
+                for t in batch
+            ]
+        }
+        user_msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
-            try:
-                resp = client.chat.completions.create(
+        batch_failed = False
+        try:
+            # 空内容自动重试：思考型模型可能把 token 预算烧在推理上导致正文为空，翻倍预算重试一次
+            attempt_budget = max_tokens_budget
+            parsed = None
+            for attempt in (1, 2):
+                kwargs = dict(
                     model=model_name,
                     messages=[
                         {"role": "system", "content": system_prompt},
@@ -850,16 +879,32 @@ def refine_captions_with_llm(
                     ],
                     response_format={"type": "json_object"},
                     temperature=0.1,
-                    max_tokens=8192,
+                    max_tokens=attempt_budget,
                 )
-            except BadRequestError:
-                resp = client.chat.completions.create(
-                    model=model_name,
-                    messages=[{"role": "user", "content": f"{system_prompt}\n\n{user_msg}"}],
-                    max_tokens=8192,
-                )
+                try:
+                    if extra_body:
+                        kwargs["extra_body"] = extra_body
+                    resp = client.chat.completions.create(**kwargs)
+                except BadRequestError:
+                    # 端点不支持 response_format/extra_body 时退回裸调用
+                    kwargs.pop("response_format", None)
+                    kwargs.pop("extra_body", None)
+                    kwargs["messages"] = [{"role": "user", "content": f"{system_prompt}\n\n{user_msg}"}]
+                    resp = client.chat.completions.create(**kwargs)
 
-            parsed = parse_llm_json_safe(resp.choices[0].message.content)
+                msg = resp.choices[0].message
+                content = (getattr(msg, "content", None) or "").strip()
+                finish = getattr(resp.choices[0], "finish_reason", "") or ""
+                if content:
+                    parsed = parse_llm_json_safe(content)
+                    break
+                reasoning_len = len(getattr(msg, "reasoning_content", "") or "")
+                print(f"   ⚠️ 第 {b_idx} 批返回空内容 (finish_reason={finish}, 思考{reasoning_len}字)，"
+                      f"提高 token 预算至 {attempt_budget * 2} 重试...")
+                attempt_budget = min(attempt_budget * 2, 32768)
+
+            if parsed is None:
+                raise ValueError(f"第 {b_idx} 批连续两次返回空内容（思考 token 耗尽预算，可调大 LLM_MAX_TOKENS）")
             items = parsed.get("captions", [])
             if not items:
                 raise ValueError(f"第 {b_idx} 批返回 captions 为空")
@@ -878,18 +923,28 @@ def refine_captions_with_llm(
                     "end": token_map[e_id]["end"],
                     "text": txt,
                 })
+            batch_ok += 1
 
-            if len(batches) > 1:
-                print(f"   ✓ 第 {b_idx}/{len(batches)} 批精修完成")
+        except Exception as e:
+            # 批次级降级：仅该批回退本地规则断句，已成功批次的结果全部保留
+            print(f"   ⚠️ 第 {b_idx} 批精修失败（{e}），该批回退本地规则断句，其余批结果保留")
+            local_caps = group_tokens_by_rules(
+                batch, glossary=glossary, max_visual_chars=max_visual_chars, is_song_mode=is_song_mode,
+            )
+            refined_captions.extend(local_caps)
+            batch_failed = True
 
-        if not refined_captions:
-            return None
+        if len(batches) > 1 and not batch_failed:
+            print(f"   ✓ 第 {b_idx}/{len(batches)} 批精修完成")
 
-        return smooth_caption_timings(refined_captions, is_song_mode=is_song_mode)
-
-    except Exception as e:
-        print(f"⚠️ 大模型精修异常（将自动回退至本地规则断句）: {e}")
+    if batch_ok == 0:
+        print("⚠️ 全部批次均失败，整篇回退本地规则断句")
         return None
+
+    if batch_ok < len(batches):
+        print(f"ℹ️ 大模型完成 {batch_ok}/{len(batches)} 批，其余批已用本地规则补齐（时间轴仍由本地回填，同步不受影响）")
+
+    return smooth_caption_timings(refined_captions, is_song_mode=is_song_mode)
 
 
 def build_srt_text(captions: List[dict]) -> str:
