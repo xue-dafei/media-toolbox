@@ -784,8 +784,33 @@ def refine_captions_with_llm(
     if not tokens:
         return []
 
-    # 调高单批词元上限：日常歌曲与中短视频 1 批直出，保留完整上下文；仅超长视频自动分批
-    batch_token_limit = 2000 if (is_song_mode and reference_lyrics) else 1500
+    # ---- 思考控制配置（分批策略依赖它，故须前置计算）----
+    # LLM_THINKING: 不设=自动（智谱端点尝试 thinking:disabled）；low/medium/high/minimal=发 reasoning_effort；
+    #               off=对任意端点强制尝试关闭 thinking。端点拒绝参数会自动记住并不再发送。
+    # LLM_BATCH_TOKENS=数字 可覆盖分批词元上限；LLM_MAX_TOKENS 覆盖 token 预算基准（默认 8192）。
+    max_tokens_budget = int(os.getenv("LLM_MAX_TOKENS", "8192"))
+    thinking_mode = os.getenv("LLM_THINKING", "").strip().lower()
+    extra_body: dict = {}
+    thinking_endpoint = False
+    if thinking_mode in ("low", "medium", "high", "minimal"):
+        extra_body = {"reasoning_effort": thinking_mode}
+        thinking_endpoint = True
+    elif thinking_mode in ("off", "disable", "disabled", "0", "false"):
+        extra_body = {"thinking": {"type": "disabled"}}
+        thinking_endpoint = True
+    elif "bigmodel.cn" in base_url or "zhipu" in base_url.lower():
+        # 智谱端点默认深度思考，字幕对齐是机械任务：优先尝试关闭；被 400 拒绝则记住不再发
+        extra_body = {"thinking": {"type": "disabled"}}
+        thinking_endpoint = True
+
+    # 分批大小：思考型端点用小批量——单批任务越小，无谓推理越短、失败重试代价越低
+    env_batch = os.getenv("LLM_BATCH_TOKENS", "").strip()
+    if env_batch.isdigit() and int(env_batch) >= 60:
+        batch_token_limit = int(env_batch)
+    elif thinking_endpoint:
+        batch_token_limit = 700
+    else:
+        batch_token_limit = 2000 if (is_song_mode and reference_lyrics) else 1500
     split_gap_ms = 1200 if is_song_mode else 600
 
     batches: List[List[dict]] = []
@@ -841,15 +866,6 @@ def refine_captions_with_llm(
     token_map = {t["id"]: t for t in tokens}
     refined_captions: List[dict] = []
 
-    # token 预算：默认 8192；思考型模型（GLM/o系）的推理 token 计入预算，可按需调大
-    max_tokens_budget = int(os.getenv("LLM_MAX_TOKENS", "8192"))
-    # 智谱 bigmodel 端点默认开启深度思考，字幕对齐是机械任务，优先尝试关闭；
-    # 若端点拒绝该参数会自动记住并在本会话内不再发送
-    extra_body: dict = {}
-    thinking_endpoint = False
-    if "bigmodel.cn" in base_url or "zhipu" in base_url.lower():
-        extra_body = {"thinking": {"type": "disabled"}}
-        thinking_endpoint = True
 
     task_desc = "歌词对齐与纠偏" if is_song_mode else "语义断句与错字纠偏"
     print(f"🤖 正在调用大模型 ({model_name}) 进行{task_desc}（共 {len(batches)} 批）...")
