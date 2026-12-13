@@ -1,0 +1,19 @@
+# 本地语音端点检测与高精度 ASR 模型 (fsmn-vad + SenseVoiceSmall)
+funasr>=1.1.0
+modelscope>=1.14.0
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# 中文分词与自定义热词边界优化
+jieba>=0.42.1
+
+# 音频波形数组处理
+numpy>=1.24.0
+
+# 可选增强：DeepSeek 大模型字幕同音纠偏与语义意群断句
+openai>=1.30.0
+python-dotenv>=1.0.0
+
+# 可选增强：Apple Silicon MLX 加速 Whisper——「5. 字幕同步校正」英文台词语义验证
+# 未安装时自动回退 SenseVoiceSmall；需要时取消注释并 pip install
+# mlx-whisper>=0.4.0
