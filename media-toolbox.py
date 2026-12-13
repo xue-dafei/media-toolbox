@@ -843,10 +843,13 @@ def refine_captions_with_llm(
 
     # token 预算：默认 8192；思考型模型（GLM/o系）的推理 token 计入预算，可按需调大
     max_tokens_budget = int(os.getenv("LLM_MAX_TOKENS", "8192"))
-    # 智谱 bigmodel 端点默认开启深度思考，字幕对齐是机械任务，关闭思考可避免推理烧光预算且大幅提速
+    # 智谱 bigmodel 端点默认开启深度思考，字幕对齐是机械任务，优先尝试关闭；
+    # 若端点拒绝该参数会自动记住并在本会话内不再发送
     extra_body: dict = {}
+    thinking_endpoint = False
     if "bigmodel.cn" in base_url or "zhipu" in base_url.lower():
         extra_body = {"thinking": {"type": "disabled"}}
+        thinking_endpoint = True
 
     task_desc = "歌词对齐与纠偏" if is_song_mode else "语义断句与错字纠偏"
     print(f"🤖 正在调用大模型 ({model_name}) 进行{task_desc}（共 {len(batches)} 批）...")
@@ -864,13 +867,19 @@ def refine_captions_with_llm(
             ]
         }
         user_msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        if thinking_endpoint:
+            # 思考型端点：请求里提示模型直接输出，压短无谓推理长度
+            user_msg += "\n（请直接输出结果 JSON，不要进行冗长推理）"
 
         batch_failed = False
         try:
-            # 空内容自动重试：思考型模型可能把 token 预算烧在推理上导致正文为空，翻倍预算重试一次
-            attempt_budget = max_tokens_budget
+            # 预算阶梯：思考型模型的推理 token 计入 max_tokens，正文为空时逐级抬高（实测思考可达数万字）
+            ladder: List[int] = []
+            for b in (max_tokens_budget, max(max_tokens_budget, 32768), 65536):
+                if not ladder or b > ladder[-1]:
+                    ladder.append(b)
             parsed = None
-            for attempt in (1, 2):
+            for attempt_i, budget in enumerate(ladder):
                 kwargs = dict(
                     model=model_name,
                     messages=[
@@ -879,18 +888,30 @@ def refine_captions_with_llm(
                     ],
                     response_format={"type": "json_object"},
                     temperature=0.1,
-                    max_tokens=attempt_budget,
+                    max_tokens=budget,
                 )
+                if extra_body:
+                    kwargs["extra_body"] = dict(extra_body)
                 try:
-                    if extra_body:
-                        kwargs["extra_body"] = extra_body
                     resp = client.chat.completions.create(**kwargs)
                 except BadRequestError:
-                    # 端点不支持 response_format/extra_body 时退回裸调用
-                    kwargs.pop("response_format", None)
-                    kwargs.pop("extra_body", None)
-                    kwargs["messages"] = [{"role": "user", "content": f"{system_prompt}\n\n{user_msg}"}]
-                    resp = client.chat.completions.create(**kwargs)
+                    if kwargs.get("extra_body"):
+                        # 端点拒绝 thinking 参数：本会话剩余请求不再携带，同一预算立即重发
+                        print("   ⚠️ 端点不接受思考开关参数，后续请求不再携带")
+                        extra_body = {}
+                        kwargs.pop("extra_body", None)
+                        try:
+                            resp = client.chat.completions.create(**kwargs)
+                        except BadRequestError:
+                            # thinking 与 response_format 双双被拒：裸合并调用兜底
+                            kwargs.pop("response_format", None)
+                            kwargs["messages"] = [{"role": "user", "content": f"{system_prompt}\n\n{user_msg}"}]
+                            resp = client.chat.completions.create(**kwargs)
+                    else:
+                        # response_format 不支持：退回裸合并调用
+                        kwargs.pop("response_format", None)
+                        kwargs["messages"] = [{"role": "user", "content": f"{system_prompt}\n\n{user_msg}"}]
+                        resp = client.chat.completions.create(**kwargs)
 
                 msg = resp.choices[0].message
                 content = (getattr(msg, "content", None) or "").strip()
@@ -899,12 +920,14 @@ def refine_captions_with_llm(
                     parsed = parse_llm_json_safe(content)
                     break
                 reasoning_len = len(getattr(msg, "reasoning_content", "") or "")
-                print(f"   ⚠️ 第 {b_idx} 批返回空内容 (finish_reason={finish}, 思考{reasoning_len}字)，"
-                      f"提高 token 预算至 {attempt_budget * 2} 重试...")
-                attempt_budget = min(attempt_budget * 2, 32768)
+                if attempt_i + 1 < len(ladder):
+                    print(f"   ⚠️ 第 {b_idx} 批正文为空 (finish_reason={finish}, 思考{reasoning_len}字)，"
+                          f"token 预算提升至 {ladder[attempt_i + 1]} 重试...")
+                else:
+                    print(f"   ⚠️ 第 {b_idx} 批正文仍为空 (finish_reason={finish}, 思考{reasoning_len}字)")
 
             if parsed is None:
-                raise ValueError(f"第 {b_idx} 批连续两次返回空内容（思考 token 耗尽预算，可调大 LLM_MAX_TOKENS）")
+                raise ValueError(f"第 {b_idx} 批正文持续为空（思考 token 耗尽全部预算档位，可调高 LLM_MAX_TOKENS）")
             items = parsed.get("captions", [])
             if not items:
                 raise ValueError(f"第 {b_idx} 批返回 captions 为空")
