@@ -1,5 +1,54 @@
 # 📋 项目开发日志 (Worklog)
 
+## 2026-12-22 (v1.5.9) - 字幕避头尾禁则、强句末翻页空档与音轨/FCPXML 帧率修复
+
+* **成对标点避头尾禁则与孤立括号修复**：同步 `ai-video-cutter` 字幕断句修复——新增 `_OPENING_PAIRS` / `_CLOSING_PAIRS` / `_PAIR_MAP`、`_compute_pair_interior_breaks`、`_repair_orphan_brackets` 与 `_repair_orphan_brackets_in_captions`；`_break_score` 重罚右括号/右书名号落行首与左括号/左书名号留行尾（`−500`）以及拆散单行可容纳的成对标点内部（`−120`）；新增 `split_long_text_balanced` 并在 `enforce_caption_hygiene` 中兜底拆分超宽行（`> max_visual_chars + 1.5`，优先回填词元时间轴），同时更新 `_split_text_for_break`、`_extract_and_normalize_llm_lines`（逗号拆分优先避开未闭合括号内部）与口播 LLM Prompt 规则 3 / 正反示例（防止 `《当你学会独处` / `》` 跨行拆散）。
+* **强句末翻页空档微调（仅口播模式）**：在 `group_tokens_by_rules`、`align_lines_to_tokens`、`split_overlong_caption` 与 `enforce_caption_hygiene` 全链路保留 `end_punct`；`smooth_caption_timings` 在口播模式下对强句末标点保留更清晰的翻页空档（`gap ≥ 240ms` 最多借用 `+80ms` 且至少留空 `160ms`，`0 ≤ gap < 240ms` 保留自然空档不贴合，短句补偿至少留空 `120ms`）；吉他弹唱模式（`is_song_mode=True`）拖音驻留逻辑保持不变。
+* **音轨起始延迟保留与 FCPXML/探测加固**：`extract_timed_tokens`、`get_sub_vad_density` 与 `sync_asr_checkpoints` 统一在 `ffmpeg` 抽音轨 `-af` 链加入 `aresample=16000:async=1:first_pts=0`，避免音轨延迟导致 SRT/FCPXML 或校准时间轴整体偏移；`parse_fps_fraction` 吸附 VFR 微抖动帧率至标准影视/广播帧率，`get_display_dimensions` 安全处理 `"N/A"`/`None`，`build_fcpxml_text` 改为精确约分有理数 `frameDuration`，`action_generate_subtitles` 过滤 `attached_pic` 内嵌封面流。
+
+---
+
+## 2026-12-20 (v1.5.8) - 功能3字幕断句深度重构：纯文本对齐、智能分批与词界标点保护
+
+* **实测问题**：《生命的得失》样片 SRT 出现词组腰斩（`正当|年`）、行尾悬空主语/连词（`你`/`而我`/`首先是`/`和`/`都`/`那么`）与跨句粘连（`都失去了他们正谈论着`）；根因在于 LLM `gap >= 600ms && len >= 35` 过激切批、逐字 JSON 手算 `start_id`/`end_id` 易错位、`enforce_caption_hygiene` 短行盲目跨句合并、Prompt 缺少约束与本地规则丢弃标点/未调用 `jieba`。
+* **LLM 纯文本断行 + 确定性对齐**：`refine_captions_with_llm` 改为 `_format_batch_for_llm` 干净连贯文本（仅 `≥450ms`/弹唱 `≥500ms` 插入 `[0.6s]` 提示）+ `{"lines": [...]}` 输出，经 `_extract_and_normalize_llm_lines`（去停顿标记、拆行内中文句号 `。` 与超长逗号）后由 `align_lines_to_tokens` 用字符级 `difflib.SequenceMatcher` 回填词元毫秒时间轴，保留覆盖率/长度比校验、单调防重叠与单批回退。
+* **智能分批与 Prompt 升级**：新增 `_split_tokens_into_batches`，仅超上限时在 `[65%, 100%]` 窗口按不重叠分档（句末标点 > 长停顿 > 句内标点 > 最大停顿）切分，多批时透传上一批末 2 行只读语境；口播 Prompt 补齐 4 条硬规则与 4 组正反示例。
+* **标点保留、词界保护与卫生化收紧**：`import difflib` 提至顶层；`extract_timed_tokens` 通过 `_attach_chunk_punctuation` 保留 SenseVoiceSmall 标点到词元 `punct` 字段（禁止跨标点合并 ASCII 词元）；`group_tokens_by_rules` / `_break_score` 接入标点加分、`_compute_word_interior_breaks`（`jieba.tokenize` 词内切分重罚 `−65`）与 `_LINE_END_BAD_PHRASES`，口播硬气口提至 `650ms`（`380ms` 软停顿防悬空）；`enforce_caption_hygiene` 新增 `merge_short_lines` 开关（LLM 路径关闭，本地路径严禁跨句末强标点且间隔收紧至 `<600ms`），`smooth_caption_timings` 为口播短句补足最高 `800ms` 可读停留。
+
+---
+
+## 2026-12-13 (v1.5.7) - 功能6对齐引擎重构：VAD互相关 → 声学波形包络匹配
+
+* **实测反馈**：453.5s 视频 vs 450.8s 新音频（0.6% 差异，远超晶振漂移量级，属录音起止点不同造成的恒定偏移）场景下，VAD 二值密度互相关置信度不足被拒——语音区间在远/近麦克风下的边界抖动使二值块互相关峰退化为宽平台，显著度指标不适配该信号；且该路径无需地拉起了 fsmn-vad + SenseVoiceSmall 两个模型。
+* **新引擎（零模型纯 DSP，`_waveform_align_offset`）**：两路音频 `ffmpeg` 解码 16kHz 单声道 → FFT 高通 200Hz 抑制机内麦低频隆隆/手持噪声 → 10ms 步长短时 RMS → 取对数 (dB) 压缩动态抹平远近麦增益差 → 减均值 + L2 归一化 → FFT 互相关（±120s 窗）+ 抛物线亚帧插值，偏移精度优于 10ms；同语义能量轮廓（音节/换气/爆破音）不依赖「是否在说话」的离散判定，对 VAD 失效的信号依然尖锐。
+* **onset 起振沿交叉验证**：包络正导数（能量上升沿，凸显辅音/爆破音起振）做第二次互相关，与包络峰偏移差 < 100ms 判「双曲线一致（强置信）」；偏差 > 300ms 时降级为候选展示。
+* **漂移体检**：头/尾各 60s 窗做局部互相关，两窗偏移差 > 150ms 提示两路存在播放速率差；窗口边界按全局偏移自适应（正偏移时头窗起点右移避越界），音频过短安全降级为单窗/零窗。
+* **置信策略反转**：不再「低置信即拒绝」——相似度 ≥ 0.50 且显著度 ≥ 3.0 自动采纳；否则列出前 3 候选偏移（1s 最小间隔去重）供用户数字选择或直接输秒数，与手动偏移输入无缝衔接，永不卡死。
+* **性能**：对齐环节从「加载 VAD+ASR 模型约 30s + 推理」降为纯 numpy FFT 两三秒；功能 5 的 VAD 互相关机制保持原样不受影响。
+
+---
+
+## 2026-12-13 (v1.5.6) - 新增功能6：外录音轨替换（零转码 remux + VAD 声学对齐）
+
+* **场景**：视频（单相机机内麦音轨）+ 分录录制的口播音频（AAC/M4A），要求用新音频替换原声并保持音画同步。
+* **零转码架构 (`build_replace_audio_cmd`)**：`-map 0:v:0 -c:v copy` 视频流直拷、时间戳原样搬运；AAC 源 `-c:a copy` 直拷进 MP4，整条命令重封装秒级完成，无任何重编码损耗；`+faststart` 便于网络播放。源音频非 AAC 时自动降级为 AAC 192k 转码兜底。
+* **复用功能5对齐机制**：`get_sub_vad_density` 分别提取相机原声与新音频的 10ms 语音活动密度，`sync_cross_correlate` FFT 互相关（±120s 窗口）求偏移；沿用原约定——返回 `b > 0` 表示第二路（新音频）内容偏早、应 `-itsoffset` 延后播放，`b < 0` 表示偏晚、应 `-ss` 切头。峰值相似度 < 0.45 或显著度 < 1.8 判低置信，自动引导手动偏移；|偏移| < 60ms 视为天然对齐。
+* **时长协调**：按偏移换算有效音频时长后与视频比较——偏长提供「截断（-shortest）/ 保留播完（画面定格末帧）」二选一；偏短提示结尾自然静音，不补帧不重编码。
+* **交互与注册**：`@register_action("6", ...)` 插件化注册进主菜单；对齐方式三级选择（自动 / 手动秒数 / 从头对齐），视频无原声轨时自动屏蔽选项一并引导手动；输出至同目录 `{stem}_replaced_audio.mp4`，完成后 ffprobe 回读时长校验。
+* **时间轴安全性**：延迟走容器层 edit list（itsoffset）、提前走输入级精确 seek（-ss），视频轨完全不参与重排，画面与声音的映射关系由 MP4 容器保证，不存在渐进漂移。
+
+---
+
+## 2026-12-13 (v1.5.5) - 功能3字幕断句重构：断点打分重组与行卫生化兜底
+
+* **问题**：吉他弹唱模式断句生硬——旧逻辑行宽超限时在超限词元前机械截断，断点常落在助词上（如「的/了/把」被甩到新行开头），或把互相紧连的语义单元劈成两行；短行零散、长行拖沓、行首尾残留句读也缺乏统一约束。
+* **断点打分重组 (`group_tokens_by_rules`)**：气口（弹唱 450ms / 口播 300ms）仍优先作为整行边界；行宽超限时改为「先并入新词元，再对行内全部候选断点打分选优」，打分维度 = 词间停顿（按气口阈值归一化，封顶 60 分）+ 位置分（偏向行中部略后，保证断行均匀）− 行首紧连虚词/行尾助动词重罚（各 −25）− 英文词元中间劈开重罚（−30）；切分后仍超限则级联继续切，替代旧的「到限即断」。
+* **行卫生化兜底 (`enforce_caption_hygiene`，新函数)**：本地规则与大模型精修结果共用同一出口，三步处理——1) 清理行首/行尾句读符号（保留 `? ! …` 等承载语气的标点）；2) 过短行（时长 < 700/900ms 且显示宽度不足 6）就近并入间隙更小的一侧，组合后宽度不超上限的 15%，无法合并则保留原样；3) 过长行（> 7s）在词元时间戳支持下的最大词间隙（25%~75% 时窗内）一分为二，切点自动吸附乐句气口，文本切分位避开英文词内部并向左避让行首虚词，右段起点对齐真实起唱。
+* **辅助函数**：抽离共享的 `join_token_words`（词元拼接与显示宽度估算）、`_break_score`（断点打分）、`split_overlong_caption`（长行气口切分）；`refine_captions_with_llm` 精修路径在整体返回前同样过卫生化，兜底大模型偶发返回的过长行/过短行/带句读行。
+* **时间轴安全性**：所有切分/合并均基于词元真实毫秒边界，衔接间隙最终仍经 `smooth_caption_timings` 平滑（负间隙收口 + 拖音驻留），音画同步逻辑不变。
+
+---
+
 ## 2026-12-13 (v1.5.4) - LLM 思考等级可配置与小批量降耗
 
 * **`LLM_THINKING` 环境变量**：`low/medium/high/minimal` → 发送 `reasoning_effort` 思考等级参数（OpenAI 兼容风格，适配支持分级思考的端点）；`off` → 对任意端点强制尝试 `thinking: disabled`；不设 → 维持自动（智谱端点尝试关闭）。被 400 拒绝时沿用记忆机制，本会话不再携带。

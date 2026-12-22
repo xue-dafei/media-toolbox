@@ -8,6 +8,7 @@ media_toolbox.py - 音视频处理工具箱
   3. AI 字幕生成 (口播模式 / 吉他弹唱与歌曲演唱双模式 -> SRT & FCPXML)
   4. 视频内封字幕提取 (单轨直出，多轨可选)
   5. 字幕自动同步校正 (VAD 互相关粗对齐 + ASR 语义检查点精修 -> SRT/ASS)
+  6. 外录音轨替换 (AAC/M4A 直拷 remux 替换视频原声 + 声学波形自动对齐)
 """
 
 import os
@@ -18,6 +19,7 @@ import json
 import math
 import shlex
 import shutil
+import difflib
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -156,38 +158,92 @@ def probe_media_streams(file_path: str) -> dict:
     return json.loads(res.stdout)
 
 
+_STANDARD_FPS_RATES: Tuple[Tuple[int, int], ...] = (
+    (24000, 1001),
+    (24, 1),
+    (25, 1),
+    (30000, 1001),
+    (30, 1),
+    (50, 1),
+    (60000, 1001),
+    (60, 1),
+)
+
+
+def _safe_int_val(val, default: int = 0) -> int:
+    if val in (None, "", "N/A"):
+        return default
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_rate_fraction(rate_str: str) -> Optional[Tuple[int, int, float]]:
+    if not rate_str or rate_str == "N/A" or "/" not in rate_str:
+        return None
+    try:
+        num, den = map(int, rate_str.split("/", 1))
+        if den > 0 and num > 0:
+            val = num / den
+            if 1.0 <= val <= 120.0:
+                return num, den, val
+    except ValueError:
+        pass
+    return None
+
+
+def _snap_standard_fps(fps_val: float, tolerance: float = 0.012) -> Optional[Tuple[int, int]]:
+    best_pair: Optional[Tuple[int, int]] = None
+    best_diff = tolerance + 1.0
+    for s_num, s_den in _STANDARD_FPS_RATES:
+        diff = abs(fps_val - (s_num / s_den))
+        if diff <= tolerance and diff < best_diff:
+            best_diff = diff
+            best_pair = (s_num, s_den)
+    return best_pair
+
+
 def parse_fps_fraction(video_stream: Optional[dict]) -> Tuple[int, int, str]:
-    """解析精确帧率分数 (num, den, expr)"""
+    """解析精确帧率分数 (num, den, expr)，将常见 VFR 微抖动吸附至标准影视/广播帧率"""
     if video_stream:
-        for key in ("avg_frame_rate", "r_frame_rate"):
-            rate_str = video_stream.get(key, "0/0")
-            if "/" in rate_str:
-                try:
-                    num, den = map(int, rate_str.split("/"))
-                    if den > 0 and 1.0 <= (num / den) <= 120.0:
-                        return num, den, f"{num}/{den}"
-                except ValueError:
-                    pass
+        avg_parsed = _parse_rate_fraction(str(video_stream.get("avg_frame_rate", "0/0") or ""))
+        r_parsed = _parse_rate_fraction(str(video_stream.get("r_frame_rate", "0/0") or ""))
+        chosen = avg_parsed if avg_parsed is not None else r_parsed
+        if chosen is not None:
+            num, den, val = chosen
+            snapped = _snap_standard_fps(val, tolerance=0.012)
+            if snapped is not None:
+                return snapped[0], snapped[1], f"{snapped[0]}/{snapped[1]}"
+            if r_parsed is not None:
+                r_snapped = _snap_standard_fps(r_parsed[2], tolerance=0.012)
+                if r_snapped is not None and abs(r_parsed[2] - val) <= 0.012:
+                    return r_snapped[0], r_snapped[1], f"{r_snapped[0]}/{r_snapped[1]}"
+            return num, den, f"{num}/{den}"
     return 30, 1, "30/1"
 
 
 def get_display_dimensions(video_stream: Optional[dict]) -> Tuple[int, int]:
     """探测校正旋转元数据后的真实显示宽高"""
-    raw_w = int(video_stream.get("width", 1920)) if video_stream else 1920
-    raw_h = int(video_stream.get("height", 1080)) if video_stream else 1080
+    raw_w = _safe_int_val(video_stream.get("width"), 1920) if video_stream else 1920
+    raw_h = _safe_int_val(video_stream.get("height"), 1080) if video_stream else 1080
+    if raw_w <= 0:
+        raw_w = 1920
+    if raw_h <= 0:
+        raw_h = 1080
     rotation = 0
     if video_stream:
         tags = video_stream.get("tags", {})
         if "rotate" in tags:
             try:
                 rotation = int(float(tags["rotate"]))
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
         for sd in video_stream.get("side_data_list", []):
             if "rotation" in sd:
                 try:
                     rotation = int(float(sd["rotation"]))
-                except ValueError:
+                except (TypeError, ValueError):
                     pass
     if abs(rotation) % 180 == 90:
         return raw_h, raw_w
@@ -377,6 +433,86 @@ _ASR_MODEL_CACHE = None
 _VAD_MODEL_CACHE: Dict[int, object] = {}
 SENSEVOICE_TAG_PATTERN = re.compile(r"<\|[^|]+\|>")
 PUNCT_PATTERN = re.compile(r"^[\s\W_]+|[\s\W_]+$", re.UNICODE)
+_STRONG_PUNCT = set("。！？!?")
+_CLAUSE_PUNCT = set("，,；;：:、")
+_ALL_BREAK_PUNCT = _STRONG_PUNCT | _CLAUSE_PUNCT
+
+
+def _pick_stronger_punct(cur: str, cand: str) -> str:
+    """在两个标点候选间优先保留强句末标点（。！？!?）"""
+    if not cand:
+        return cur
+    if not cur:
+        return cand
+    if cand in _STRONG_PUNCT and cur not in _STRONG_PUNCT:
+        return cand
+    return cur
+
+
+def _extract_punct_from_str(s: str) -> str:
+    found = ""
+    for ch in s:
+        if ch in _ALL_BREAK_PUNCT:
+            found = _pick_stronger_punct(found, ch)
+    return found
+
+
+def _norm_align_chars(text: str) -> List[str]:
+    """抽取用于对齐的标准化字符序列（小写 CJK + ASCII 字母数字）"""
+    out: List[str] = []
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            out.append(ch)
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
+            out.append(ch.lower())
+    return out
+
+
+def _attach_chunk_punctuation(chunk_tokens: List[dict], raw_text: str) -> None:
+    """将 SenseVoiceSmall 原始文本中的句读标点对齐挂载到对应词元的 punct 字段"""
+    if not chunk_tokens or not raw_text:
+        return
+    plain_text = SENSEVOICE_TAG_PATTERN.sub("", raw_text)
+    if not any(ch in _ALL_BREAK_PUNCT for ch in plain_text):
+        return
+
+    plain_chars: List[str] = []
+    punct_after: Dict[int, str] = {}
+    for ch in plain_text:
+        if "\u4e00" <= ch <= "\u9fff":
+            plain_chars.append(ch)
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9"):
+            plain_chars.append(ch.lower())
+        elif ch in _ALL_BREAK_PUNCT and plain_chars:
+            last_i = len(plain_chars) - 1
+            punct_after[last_i] = _pick_stronger_punct(punct_after.get(last_i, ""), ch)
+
+    if not plain_chars or not punct_after:
+        return
+
+    tok_chars: List[str] = []
+    tok_char_owner: List[int] = []
+    for idx, tok in enumerate(chunk_tokens):
+        for ch in _norm_align_chars(tok["word"]):
+            tok_chars.append(ch)
+            tok_char_owner.append(idx)
+
+    if not tok_chars:
+        return
+
+    matcher = difflib.SequenceMatcher(None, plain_chars, tok_chars, autojunk=False)
+    for blk in matcher.get_matching_blocks():
+        for k in range(blk.size):
+            p_i = blk.a + k
+            if p_i not in punct_after:
+                continue
+            t_i = blk.b + k
+            owner = tok_char_owner[t_i]
+            # 仅在该字符位于词元尾部（或词元内唯一字符）时挂载标点，避免落在多字符词元内部
+            if t_i + 1 < len(tok_char_owner) and tok_char_owner[t_i + 1] == owner:
+                continue
+            p_ch = punct_after[p_i]
+            chunk_tokens[owner]["punct"] = _pick_stronger_punct(chunk_tokens[owner].get("punct", ""), p_ch)
 
 
 def get_local_models(max_end_silence_ms: int = 500):
@@ -522,10 +658,11 @@ def extract_timed_tokens(
         # 2. lowpass=f=5800: 滤除钢弦拨弦/指甲摩擦高频杂音
         # 3. equalizer=f=2200: 提升人声咬字清晰度频段 (+3.5dB)
         # 4. acompressor: 压平扫弦动态峰值，托起轻声唱腔
-        af_args = []
+        af_args = ["-af", "aresample=16000:async=1:first_pts=0"]
         if is_song_mode and vocal_filter:
             af_args = [
                 "-af",
+                "aresample=16000:async=1:first_pts=0,"
                 "pan=mono|c0=0.5*c0+0.5*c1,"
                 "highpass=f=185,lowpass=f=5800,"
                 "equalizer=f=2200:t=q:w=1.2:g=3.5,"
@@ -609,12 +746,21 @@ def extract_timed_tokens(
                 for raw_w, ts_pair in zip(words_list, ts_list):
                     if not isinstance(raw_w, str) or SENSEVOICE_TAG_PATTERN.fullmatch(raw_w.strip()):
                         continue
+                    no_tags = SENSEVOICE_TAG_PATTERN.sub("", raw_w).replace("\u2581", " ").strip()
                     cleaned = clean_asr_token(raw_w)
                     if not cleaned:
+                        punct_only = _extract_punct_from_str(no_tags)
+                        if punct_only and chunk_tokens:
+                            chunk_tokens[-1]["punct"] = _pick_stronger_punct(chunk_tokens[-1].get("punct", ""), punct_only)
                         continue
+                    # 提取附着在词元尾部的标点符号（保留 word 本身干净）
+                    tail_punct = ""
+                    m_tail = re.search(r"[\s\W_]+$", no_tags, flags=re.UNICODE)
+                    if m_tail:
+                        tail_punct = _extract_punct_from_str(m_tail.group(0))
                     ws = max(c_start, min(c_end - 10, c_start + round(float(ts_pair[0]))))
                     we = max(ws + 10, min(c_end, c_start + round(float(ts_pair[1]))))
-                    chunk_tokens.append({"word": cleaned, "start": ws, "end": we})
+                    chunk_tokens.append({"word": cleaned, "start": ws, "end": we, "punct": tail_punct})
             else:
                 clean_txt = clean_asr_token(raw_text)
                 pieces = re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]", clean_txt)
@@ -623,8 +769,11 @@ def extract_timed_tokens(
                     cur = c_start
                     for p in pieces:
                         w_dur = max(10, round(dur * len(p) / max(1, len(clean_txt))))
-                        chunk_tokens.append({"word": p, "start": cur, "end": min(c_end, cur + w_dur)})
+                        chunk_tokens.append({"word": p, "start": cur, "end": min(c_end, cur + w_dur), "punct": ""})
                         cur += w_dur
+
+            # 用原始带标点文本补全/核对词元尾部标点
+            _attach_chunk_punctuation(chunk_tokens, raw_text)
 
             # 弹唱模式专项：句首吸附起唱瞬间，句尾延伸覆盖长拖音衰减
             if is_song_mode and chunk_tokens:
@@ -640,27 +789,45 @@ def extract_timed_tokens(
     merged_tokens: List[dict] = []
     for tok in raw_tokens:
         if not merged_tokens:
-            merged_tokens.append({"id": 0, "word": tok["word"], "start": tok["start"], "end": tok["end"]})
+            merged_tokens.append({
+                "id": 0,
+                "word": tok["word"],
+                "start": tok["start"],
+                "end": tok["end"],
+                "punct": tok.get("punct", ""),
+            })
             continue
         prev = merged_tokens[-1]
         gap = tok["start"] - prev["end"]
         both_ascii = bool(re.fullmatch(r"[A-Za-z0-9]+", prev["word"])) and bool(re.fullmatch(r"[A-Za-z0-9]+", tok["word"]))
-        if both_ascii and gap < 60 and len(prev["word"] + tok["word"]) <= 16:
+        if both_ascii and gap < 60 and not prev.get("punct") and len(prev["word"] + tok["word"]) <= 16:
             prev["word"] += tok["word"]
             prev["end"] = max(prev["end"], tok["end"])
+            prev["punct"] = tok.get("punct", "")
         else:
             merged_tokens.append({
                 "id": len(merged_tokens),
                 "word": tok["word"],
                 "start": tok["start"],
                 "end": tok["end"],
+                "punct": tok.get("punct", ""),
             })
 
     return merged_tokens
 
 
+def _is_strong_sentence_end_caption(cap: dict) -> bool:
+    ep = str(cap.get("end_punct", "") or "")
+    if ep in _STRONG_PUNCT:
+        return True
+    if cap.get("_ends_sentence") or cap.get("sentence_end"):
+        return True
+    txt = str(cap.get("text", "") or "").rstrip()
+    return bool(txt and txt[-1] in _STRONG_PUNCT)
+
+
 def smooth_caption_timings(captions: List[dict], is_song_mode: bool = False) -> List[dict]:
-    """平滑相邻字幕衔接间隙；弹唱模式下额外保留句尾拖音驻留时间"""
+    """平滑相邻字幕衔接间隙；弹唱模式保留句尾拖音驻留，口播模式对强句末标点保留更清晰的翻页空档"""
     tail_hold_ms = 550 if is_song_mode else 120
     final_hold_ms = 800 if is_song_mode else 200
     merge_gap_ms = 120 if is_song_mode else 180
@@ -669,16 +836,588 @@ def smooth_caption_timings(captions: List[dict], is_song_mode: bool = False) -> 
         if i + 1 < len(captions):
             nxt_s = captions[i + 1]["start"]
             gap = nxt_s - captions[i]["end"]
-            if gap < 0:
+            strong_end = (not is_song_mode) and _is_strong_sentence_end_caption(captions[i])
+            if strong_end:
+                if gap < 0:
+                    captions[i]["end"] = nxt_s
+                elif gap >= 240:
+                    captions[i]["end"] = min(nxt_s - 160, captions[i]["end"] + 80)
+                # 0 <= gap < 240ms 时保留自然句末翻页空档，不强行贴合下一句
+                cur_dur = captions[i]["end"] - captions[i]["start"]
+                if cur_dur < 800:
+                    extra = min(450, 800 - cur_dur)
+                    safe_limit = max(captions[i]["end"], nxt_s - 120)
+                    captions[i]["end"] = min(safe_limit, captions[i]["end"] + extra)
+            elif gap < 0:
                 captions[i]["end"] = nxt_s
             elif gap < merge_gap_ms:
                 captions[i]["end"] = nxt_s
             else:
                 safe_limit = max(captions[i]["end"], nxt_s - (80 if is_song_mode else 0))
-                captions[i]["end"] = min(safe_limit, captions[i]["end"] + tail_hold_ms)
+                desired_hold = tail_hold_ms
+                if not is_song_mode:
+                    cur_dur = captions[i]["end"] - captions[i]["start"]
+                    if cur_dur < 800:
+                        desired_hold = max(tail_hold_ms, min(450, 800 - cur_dur))
+                captions[i]["end"] = min(safe_limit, captions[i]["end"] + desired_hold)
         else:
             captions[i]["end"] += final_hold_ms
     return captions
+
+
+# ---- 断句启发式常量：行首/行尾不宜落单的「紧连虚词」与常见起首连词 ----
+# 行首扣分：与后文紧连的助词/副词/介词，落在断点后（新行开头）会显得断句割裂
+_LINE_START_CLINGERS = set("的了着过吗呢吧啊呀哦哇啦嗯呗也都很就还再更最把被向往在是和与或但而不没让使跟对从以为能会想帮别")
+# 行尾扣分：黏住下一语义单元的助动词/连词/介词，落在断点前（本行结尾）同样割裂
+_LINE_END_CLINGERS = set("把被让使跟对从以向往为和与或但而请在不没很挺更最就还想能会可要帮给替将需")
+# 行尾不宜悬空的多字连词/起首语
+_LINE_END_BAD_PHRASES = (
+    "首先是", "首先", "那么", "既然", "因为", "所以", "但是", "然而", "而且", "如果",
+    "虽然", "或者", "以及", "于是", "并且", "同时", "另外", "不过", "其实", "不仅",
+    "只是", "可是", "还是", "比如", "例如", "而我", "而你", "而他", "然后", "接着",
+    "甚至", "反而", "因此", "从而", "尽管", "无论", "只要", "只有", "哪怕", "即使",
+    "除非", "以免", "为了", "关于", "对于", "至于", "作为",
+)
+# 行首/行尾需清理的纯句读符号（保留 ? ! … 等承载语气的标点）
+_BOUNDARY_PUNCT_PATTERN = re.compile(r"^[，。、；：,.:;·\s]+|[，。、；：,.:;·\s]+$")
+_OPENING_PAIRS = set("《「『【（(“‘[<")
+_CLOSING_PAIRS = set("》」』】）)”’]>")
+_PAIR_MAP = {
+    "《": "》",
+    "「": "」",
+    "『": "』",
+    "【": "】",
+    "（": "）",
+    "(": ")",
+    "“": "”",
+    "‘": "’",
+    "[": "]",
+    "<": ">",
+}
+_ASCII_CHAR_PATTERN = re.compile(r"[A-Za-z0-9._-]")
+_ASCII_ALNUM_PATTERN = re.compile(r"[A-Za-z0-9]")
+_MAX_CAPTION_DURATION_MS = 7000
+
+
+def _text_vlen(text: str) -> float:
+    """估算显示宽度（CJK 记 1.0，其余记 0.55）"""
+    return sum(1.0 if "\u4e00" <= c <= "\u9fff" else 0.55 for c in text)
+
+
+def join_token_words(words: List[str]) -> Tuple[float, str]:
+    """合并词元为展示文本（英文词邻接处补空格）并估算显示宽度"""
+    s = ""
+    for w in words:
+        if s and _ASCII_CHAR_PATTERN.fullmatch(s[-1]) and _ASCII_CHAR_PATTERN.fullmatch(w[0]):
+            s += " " + w
+        else:
+            s += w
+    return _text_vlen(s), s
+
+
+def _compute_word_interior_breaks(words: List[dict]) -> set:
+    """借助 jieba 识别会劈开完整词组的词元边界下标（未安装 jieba 时返回空集）"""
+    if not HAS_JIEBA or len(words) < 2:
+        return set()
+    full_parts: List[str] = []
+    offsets: List[int] = []
+    pos = 0
+    for w in words:
+        offsets.append(pos)
+        txt = w["word"]
+        full_parts.append(txt)
+        pos += len(txt)
+    full = "".join(full_parts)
+    if not full:
+        return set()
+    interior = set()
+    spans = list(jieba.tokenize(full))
+    bi = 1
+    for _, s, e in spans:
+        if e - s <= 1:
+            continue
+        while bi < len(offsets) and offsets[bi] <= s:
+            bi += 1
+        k = bi
+        while k < len(offsets) and offsets[k] < e:
+            interior.add(k)
+            k += 1
+    return interior
+
+
+def _compute_pair_interior_breaks(atoms: List[str], max_visual_chars: float) -> set:
+    """识别整段可放入单行的成对标点区间（如《当你学会独处》），标记其内部切分下标以防止拆散"""
+    stack: List[Tuple[str, int]] = []
+    interior = set()
+    for idx, atom in enumerate(atoms):
+        for ch in atom:
+            if ch in _PAIR_MAP:
+                stack.append((_PAIR_MAP[ch], idx))
+            elif ch in _CLOSING_PAIRS and stack:
+                for s_pos in range(len(stack) - 1, -1, -1):
+                    if stack[s_pos][0] == ch:
+                        open_i = stack[s_pos][1]
+                        del stack[s_pos:]
+                        span_txt = "".join(atoms[open_i : idx + 1])
+                        if _text_vlen(span_txt) <= max_visual_chars:
+                            for k in range(open_i + 1, idx + 1):
+                                interior.add(k)
+                        break
+    return interior
+
+
+def _repair_orphan_brackets(lines: List[str]) -> List[str]:
+    """修复跨行孤立的开闭括号/书名号：行首右括号移至上一行末，行尾左括号移至下一行首"""
+    if len(lines) < 2:
+        return [ln for ln in lines if ln.strip()]
+    repaired = [str(ln) for ln in lines]
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i + 1 < len(repaired):
+            cur = repaired[i].strip()
+            nxt = repaired[i + 1].strip()
+            if not cur:
+                repaired.pop(i)
+                changed = True
+                continue
+            if not nxt:
+                repaired.pop(i + 1)
+                changed = True
+                continue
+            while nxt and nxt[0] in _CLOSING_PAIRS:
+                cur = cur + nxt[0]
+                nxt = nxt[1:].lstrip()
+                changed = True
+            while cur and cur[-1] in _OPENING_PAIRS and nxt:
+                nxt = cur[-1] + nxt
+                cur = cur[:-1].rstrip()
+                changed = True
+            repaired[i] = cur
+            repaired[i + 1] = nxt
+            i += 1
+    return [ln.strip() for ln in repaired if ln.strip()]
+
+
+def _repair_orphan_brackets_in_captions(captions: List[dict]) -> List[dict]:
+    """修复相邻字幕条边界处孤立的开闭括号/书名号，保留时间轴与 end_punct 等字段"""
+    if len(captions) < 2:
+        return [c for c in captions if str(c.get("text", "")).strip()]
+    repaired = [{**c, "text": str(c.get("text", ""))} for c in captions]
+    changed = True
+    while changed:
+        changed = False
+        i = 0
+        while i + 1 < len(repaired):
+            cur = repaired[i]["text"].strip()
+            nxt = repaired[i + 1]["text"].strip()
+            if not cur:
+                repaired.pop(i)
+                changed = True
+                continue
+            if not nxt:
+                repaired.pop(i + 1)
+                changed = True
+                continue
+            while nxt and nxt[0] in _CLOSING_PAIRS:
+                cur = cur + nxt[0]
+                nxt = nxt[1:].lstrip()
+                changed = True
+            while cur and cur[-1] in _OPENING_PAIRS and nxt:
+                nxt = cur[-1] + nxt
+                cur = cur[:-1].rstrip()
+                changed = True
+            repaired[i]["text"] = cur
+            repaired[i + 1]["text"] = nxt
+            i += 1
+    return [c for c in repaired if str(c.get("text", "")).strip()]
+
+
+def _break_score(
+    prev_word: str,
+    next_word: str,
+    gap_ms: int,
+    pause_break_ms: int,
+    pos_frac: float,
+    punct_after_prev: str = "",
+    in_jieba_word: bool = False,
+    prev_context: str = "",
+    inside_pair: bool = False,
+) -> float:
+    """
+    断点候选打分（值越大越适合在此换行）：
+    - 词间停顿越大越优（按气口阈值归一化封顶，优先落在乐句气口）；
+    - ASR 句末标点 (+90) / 句内标点 (+45) 强引导自然断句；
+    - 位置分微弱偏向行中部略后，保证断行均匀、避免行尾拖出孤字；
+    - 中文避头尾禁则：严禁右书名号/右括号落行首 (-500)、左书名号/左括号留行尾 (-500)，优先不拆散成对符号内部 (-120)；
+    - 非标点处劈开 jieba 完整词组重罚 (-65)；
+    - 行首虚词 / 行尾助词 / 行尾起首短语重罚（有真实标点时不扣分）；
+    - 英文词元邻接处扣分，避免劈开英文词组。
+    """
+    score = max(0.0, min(gap_ms, pause_break_ms)) / max(1, pause_break_ms) * 55.0
+    if punct_after_prev in _STRONG_PUNCT:
+        score += 90.0
+    elif punct_after_prev in _CLAUSE_PUNCT:
+        score += 45.0
+    score -= abs(pos_frac - 0.55) * 12.0
+    p = prev_word[-1:] if prev_word else ""
+    n = next_word[:1] if next_word else ""
+    if n and n in _CLOSING_PAIRS:
+        score -= 500.0
+    if p and p in _OPENING_PAIRS:
+        score -= 500.0
+    if inside_pair:
+        score -= 120.0
+    if p and p in _CLOSING_PAIRS:
+        score += 30.0
+    if n and n in _OPENING_PAIRS:
+        score += 30.0
+    if not punct_after_prev:
+        if in_jieba_word:
+            score -= 65.0
+        if n and "\u4e00" <= n <= "\u9fff" and n in _LINE_START_CLINGERS:
+            score -= 25.0
+        if p and "\u4e00" <= p <= "\u9fff" and p in _LINE_END_CLINGERS:
+            score -= 25.0
+        if prev_context and prev_context.endswith(_LINE_END_BAD_PHRASES):
+            score -= 40.0
+    if p and n and _ASCII_CHAR_PATTERN.fullmatch(p) and _ASCII_CHAR_PATTERN.fullmatch(n):
+        score -= 35.0
+    return score
+
+
+def split_long_text_balanced(text: str, max_visual_chars: float) -> List[str]:
+    """将超长单行字幕按标点优先、断点打分（避 jieba 词内、成对符号内部与悬空虚词）拆分为多条短字幕"""
+    plain = _BOUNDARY_PUNCT_PATTERN.sub("", text.strip()).strip()
+    if not plain or _text_vlen(plain) <= max_visual_chars + 1.0:
+        return [plain] if plain else []
+
+    punct_parts = [p.strip() for p in re.split(r"(?<=[，,、；;！？!?。])", plain) if p.strip()]
+    if len(punct_parts) > 1:
+        merged: List[str] = []
+        for p in punct_parts:
+            if merged and _text_vlen(merged[-1] + p) <= max_visual_chars:
+                merged[-1] += p
+            else:
+                merged.append(p)
+        if all(_text_vlen(m) <= max_visual_chars + 1.5 for m in merged):
+            cleaned_parts = [_BOUNDARY_PUNCT_PATTERN.sub("", m).strip() for m in merged]
+            return _repair_orphan_brackets([c for c in cleaned_parts if c])
+
+    def _split_recursive(seg: str) -> List[str]:
+        seg = _BOUNDARY_PUNCT_PATTERN.sub("", seg.strip()).strip()
+        if not seg or _text_vlen(seg) <= max_visual_chars + 1.0:
+            return [seg] if seg else []
+        atoms = re.findall(r"[A-Za-z0-9._-]+|[^\s]", seg)
+        if len(atoms) < 2:
+            return [seg]
+        pseudo = [{"word": a} for a in atoms]
+        interior = _compute_word_interior_breaks(pseudo)
+        pair_interior = _compute_pair_interior_breaks(atoms, max_visual_chars)
+        best_i = -1
+        best_s = -1e12
+        for i in range(1, len(atoms)):
+            prev_w = atoms[i - 1]
+            next_w = atoms[i]
+            punct_prev = prev_w[-1] if (prev_w and prev_w[-1] in _ALL_BREAK_PUNCT) else ""
+            prev_ctx = "".join(atoms[max(0, i - 4):i])
+            sc = _break_score(
+                prev_w,
+                next_w,
+                0,
+                650,
+                i / len(atoms),
+                punct_after_prev=punct_prev,
+                in_jieba_word=(i in interior),
+                prev_context=prev_ctx,
+                inside_pair=(i in pair_interior),
+            )
+            if sc > best_s:
+                best_s = sc
+                best_i = i
+        if best_i <= 0:
+            return [seg]
+        left = _BOUNDARY_PUNCT_PATTERN.sub("", join_token_words(atoms[:best_i])[1]).strip()
+        right = _BOUNDARY_PUNCT_PATTERN.sub("", join_token_words(atoms[best_i:])[1]).strip()
+        if not left or not right:
+            return [seg]
+        return _split_recursive(left) + _split_recursive(right)
+
+    return _repair_orphan_brackets(_split_recursive(plain))
+
+
+def _split_text_for_break(text: str, frac: float) -> Tuple[str, str]:
+    """按标点优先、比例兜底寻找文本切分位：避开英文词内部、成对标点边界及行首紧连虚词/行尾助词"""
+    n = len(text)
+    if n < 2:
+        return "".strip(), text.strip()
+
+    def bad_boundary(p: int) -> bool:
+        if not (0 < p < n):
+            return True
+        if _ASCII_ALNUM_PATTERN.fullmatch(text[p - 1]) and _ASCII_ALNUM_PATTERN.fullmatch(text[p]):
+            return True
+        if text[p] in _CLOSING_PAIRS or text[p - 1] in _OPENING_PAIRS:
+            return True
+        return False
+
+    pos = max(1, min(n - 1, round(frac * n)))
+    lo = max(2, round((frac - 0.25) * n))
+    hi = min(n - 2, round((frac + 0.25) * n))
+    strong_hits = [i + 1 for i in range(lo - 1, hi) if 0 <= i < n - 1 and text[i] in _STRONG_PUNCT and not bad_boundary(i + 1)]
+    clause_hits = [i + 1 for i in range(lo - 1, hi) if 0 <= i < n - 1 and text[i] in _CLAUSE_PUNCT and not bad_boundary(i + 1)]
+
+    split_at = None
+    if strong_hits:
+        split_at = min(strong_hits, key=lambda p: abs(p - pos))
+    elif clause_hits:
+        split_at = min(clause_hits, key=lambda p: abs(p - pos))
+
+    if split_at is None:
+        for p in range(pos, max(0, pos - 6) - 1, -1):  # 向左找最近的非词内/非禁则边界（保持前段饱满）
+            if 0 < p < n and not bad_boundary(p):
+                split_at = p
+                break
+        if split_at is None:
+            for p in range(pos + 1, min(n - 1, pos + 6) + 1):  # 再向右小窗补救
+                if not bad_boundary(p):
+                    split_at = p
+                    break
+            split_at = split_at if split_at is not None else pos
+        for _ in range(2):  # 行首虚词避让：右行以紧连虚词开头时向左挪一字
+            if 1 < split_at < n and text[split_at] in _LINE_START_CLINGERS and not bad_boundary(split_at - 1):
+                split_at -= 1
+            else:
+                break
+        if 0 < split_at < n - 1 and text[split_at - 1] in _LINE_END_CLINGERS and not bad_boundary(split_at + 1):
+            split_at += 1
+
+    left = _BOUNDARY_PUNCT_PATTERN.sub("", text[:split_at]).strip()
+    right = _BOUNDARY_PUNCT_PATTERN.sub("", text[split_at:]).strip()
+    repaired = _repair_orphan_brackets([left, right])
+    if len(repaired) >= 2:
+        return repaired[0], repaired[1]
+    return (repaired[0] if repaired else ""), ""
+
+
+def _find_caption_split(cap: dict, tokens: Optional[List[dict]]) -> Optional[Tuple[int, int, float]]:
+    """
+    在字幕行内寻找最佳切分点：
+    - 时间区间 [25%, 75%] 内词间隙最大者优先（乐句气口/换气点）；
+    - 无明显间隙时取最接近时长中点的词元结；
+    - 返回 (左段结束 ms, 右段开始 ms, 文本切分比例)；无可用词元信息时返回 None。
+    """
+    if not tokens:
+        return None
+    start, end = cap["start"], cap["end"]
+    local = [t for t in tokens if t["end"] > start and t["start"] < end]
+    if len(local) < 3:
+        return None
+
+    total_chars = sum(len(t["word"]) for t in local)
+    lo, hi = start + (end - start) * 0.25, start + (end - start) * 0.75
+    items: List[Tuple[float, int, int, int, float]] = []  # (junction 中点, 间隙, 左段结束, 右段开始, 文本占比)
+    cum = 0
+    for i in range(len(local) - 1):
+        a_end, b_start = local[i]["end"], local[i + 1]["start"]
+        cum += len(local[i]["word"])
+        items.append(((a_end + b_start) / 2, b_start - a_end, a_end, max(b_start, a_end), cum / max(1, total_chars)))
+    if not items:
+        return None
+
+    mid_target = (lo + hi) / 2
+    band = [it for it in items if lo <= it[0] <= hi]
+    pick = max(band, key=lambda it: (max(it[1], 0), -abs(it[0] - mid_target))) if band \
+        else min(items, key=lambda it: abs(it[0] - mid_target))
+    _, _, a_end, b_start, frac = pick
+    return a_end, b_start, frac
+
+
+def split_overlong_caption(cap: dict, tokens: Optional[List[dict]]) -> List[dict]:
+    """过长行（> 7s）在词间隙最大的气口一分为二并循环压缩至时长合规；文本切分点同步避让英文词、成对符号与行首虚词"""
+    orig_ep = str(cap.get("end_punct", "") or "")
+    pending: List[dict] = [cap]
+    pieces: List[dict] = []
+    while pending:
+        cur = pending.pop(0)
+        total = cur["end"] - cur["start"]
+        if total <= _MAX_CAPTION_DURATION_MS or len(cur["text"]) < 4:
+            pieces.append(cur)
+            continue
+
+        found = _find_caption_split(cur, tokens)
+        if found is not None:
+            a_end, b_start, frac = found
+            a_end = min(max(a_end, cur["start"] + 300), cur["end"] - 300)
+            b_start = min(max(b_start, a_end), cur["end"] - 200)
+        else:
+            mid = cur["start"] + total // 2
+            a_end, b_start, frac = mid, mid, 0.5
+
+        text_l, text_r = _split_text_for_break(cur["text"], frac)
+        if not text_l or not text_r:
+            pieces.append(cur)
+            continue
+        pieces.append({"start": cur["start"], "end": a_end, "text": text_l})
+        pending.insert(0, {"start": max(a_end, b_start), "end": cur["end"], "text": text_r})
+    if orig_ep and pieces:
+        pieces[-1]["end_punct"] = orig_ep
+    return pieces
+
+
+def enforce_caption_hygiene(
+    captions: List[dict],
+    tokens: Optional[List[dict]] = None,
+    max_visual_chars: float = 17.5,
+    is_song_mode: bool = False,
+    merge_short_lines: bool = True,
+) -> List[dict]:
+    """
+    字幕行卫生化兜底（本地规则断句与大模型精修结果通用）：
+    1. 行首/行尾句读符号清理（保留 ? ! … 承载语气，清理前保留 end_punct 供强句末翻页空档判定）；
+    2. 过短行就近合并（仅本地规则启用；严禁跨句末标点合并，间隔收紧为 600ms/900ms）；
+    3. 超宽行（> max_visual_chars + 1.5）均衡拆分并避让成对标点，过长行（时长 > 7s）在乐句气口一分为二；
+    4. 修复相邻字幕边界处孤立的开闭括号/书名号。
+    """
+    if not captions:
+        return captions
+
+    min_dur_ms = 900 if is_song_mode else 700
+    max_merge_gap_ms = 900 if is_song_mode else 600
+    width_limit = max_visual_chars * 1.15
+
+    # 1) 行首/行尾句读清理（先记录句末强标点）
+    cleaned: List[dict] = []
+    for cap in captions:
+        raw_txt = str(cap.get("text", "")).strip()
+        orig_end_punct = str(cap.get("end_punct", "") or "")
+        if not orig_end_punct and raw_txt and raw_txt[-1] in _STRONG_PUNCT:
+            orig_end_punct = raw_txt[-1]
+        ends_sentence = bool(orig_end_punct in _STRONG_PUNCT)
+        txt = _BOUNDARY_PUNCT_PATTERN.sub("", raw_txt).strip()
+        if txt:
+            entry = {
+                "start": cap["start"],
+                "end": cap["end"],
+                "text": txt,
+                "_ends_sentence": ends_sentence,
+            }
+            if orig_end_punct:
+                entry["end_punct"] = orig_end_punct
+            cleaned.append(entry)
+    captions = cleaned
+    if not captions:
+        return captions
+
+    # 2) 过短行就近合并（大模型精修路径关闭此步骤，避免破坏语义独立短句）
+    if merge_short_lines:
+        def mergeable(a: dict, b: dict) -> bool:
+            return (
+                not a.get("_ends_sentence")
+                and 0 <= b["start"] - a["end"] < max_merge_gap_ms
+                and _text_vlen(a["text"]) + _text_vlen(b["text"]) <= width_limit
+            )
+
+        def combine(a: dict, b: dict) -> dict:
+            joined = join_token_words([a["text"], b["text"]])[1]
+            combined = {
+                "start": a["start"],
+                "end": max(a["end"], b["end"]),
+                "text": joined,
+                "_ends_sentence": b.get("_ends_sentence", False),
+            }
+            if b.get("end_punct"):
+                combined["end_punct"] = b["end_punct"]
+            return combined
+
+        merged: List[dict] = []
+        idx = 0
+        while idx < len(captions):
+            cur = captions[idx]
+            if cur["end"] - cur["start"] >= min_dur_ms or _text_vlen(cur["text"]) >= 4.5:
+                merged.append(cur)
+                idx += 1
+                continue
+            left, right = (merged[-1] if merged else None), (captions[idx + 1] if idx + 1 < len(captions) else None)
+            gap_left = (cur["start"] - left["end"]) if (left and mergeable(left, cur)) else None
+            gap_right = (right["start"] - cur["end"]) if (right and mergeable(cur, right)) else None
+            if gap_left is None and gap_right is None:
+                merged.append(cur)
+                idx += 1
+            elif gap_right is None or (gap_left is not None and gap_left <= gap_right):
+                merged[-1] = combine(left, cur)
+                idx += 1
+            else:
+                captions[idx + 1] = combine(cur, right)
+                idx += 1
+        captions = merged
+
+    # 3) 超宽行均衡切分 / 过长行气口切分（保留 end_punct 并剥离 _ends_sentence 内部标记）
+    final: List[dict] = []
+    for cap in captions:
+        orig_ep = str(cap.get("end_punct", "") or "")
+        clean_cap = {"start": cap["start"], "end": cap["end"], "text": cap["text"]}
+        if orig_ep:
+            clean_cap["end_punct"] = orig_ep
+
+        too_wide = _text_vlen(clean_cap["text"]) > max_visual_chars + 1.5
+        if too_wide:
+            parts = split_long_text_balanced(clean_cap["text"], max_visual_chars)
+            if len(parts) > 1:
+                sub_caps: Optional[List[dict]] = None
+                if tokens:
+                    local_toks = [t for t in tokens if t["end"] > clean_cap["start"] and t["start"] < clean_cap["end"]]
+                    if local_toks:
+                        aligned_parts = align_lines_to_tokens(
+                            parts,
+                            local_toks,
+                            glossary=[],
+                            is_song_mode=is_song_mode,
+                        )
+                        if aligned_parts and len(aligned_parts) == len(parts):
+                            for p_idx, ap in enumerate(aligned_parts):
+                                ap["start"] = max(clean_cap["start"], min(clean_cap["end"] - 80, ap["start"]))
+                                ap["end"] = max(ap["start"] + 80, min(clean_cap["end"], ap["end"]))
+                                if p_idx == len(aligned_parts) - 1 and orig_ep and not ap.get("end_punct"):
+                                    ap["end_punct"] = orig_ep
+                            sub_caps = aligned_parts
+                if sub_caps is None:
+                    total_dur = max(100, clean_cap["end"] - clean_cap["start"])
+                    weights = [max(1.0, _text_vlen(p)) for p in parts]
+                    w_sum = sum(weights)
+                    cur_s = clean_cap["start"]
+                    sub_caps = []
+                    for p_idx, (part, w) in enumerate(zip(parts, weights)):
+                        if p_idx == len(parts) - 1:
+                            cur_e = clean_cap["end"]
+                        else:
+                            cur_e = min(clean_cap["end"], cur_s + max(150, int(round(total_dur * (w / w_sum)))))
+                        entry = {
+                            "start": cur_s,
+                            "end": max(cur_s + 80, cur_e),
+                            "text": part,
+                        }
+                        if p_idx == len(parts) - 1 and orig_ep:
+                            entry["end_punct"] = orig_ep
+                        sub_caps.append(entry)
+                        cur_s = cur_e
+                for sc in sub_caps:
+                    final.extend(
+                        split_overlong_caption(sc, tokens)
+                        if sc["end"] - sc["start"] > _MAX_CAPTION_DURATION_MS
+                        else [sc]
+                    )
+                continue
+
+        final.extend(
+            split_overlong_caption(clean_cap, tokens)
+            if clean_cap["end"] - clean_cap["start"] > _MAX_CAPTION_DURATION_MS
+            else [clean_cap]
+        )
+
+    # 4) 修复跨行孤立的开闭括号/书名号
+    return _repair_orphan_brackets_in_captions(final)
 
 
 def group_tokens_by_rules(
@@ -687,52 +1426,114 @@ def group_tokens_by_rules(
     max_visual_chars: float = 17.5,
     is_song_mode: bool = False,
 ) -> List[dict]:
-    """本地规则断句：弹唱模式下按 450ms 乐句气口断行，口播模式下按 300ms 停顿断行"""
+    """
+    本地规则断句（标点 + jieba 词界 + 断点打分重组）：
+    - 长气口（弹唱 550ms / 口播 650ms）与强句末标点优先作为整行边界；
+    - 中等停顿（弹唱 420ms / 口播 380ms）仅在已有标点或语义足够完整（不以虚词/起首连词悬空）时断行；
+    - 行宽超限时对行内所有候选断点打分（标点 > 气口 > 中部偏后 > 不劈 jieba 词组 > 避行首虚词/行尾助词 > 不劈英文词）；
+    - 组行后经 enforce_caption_hygiene 卫生化（去首尾标点、安全合并过短行、切分过长行）。
+    """
     if not tokens:
         return []
 
-    pause_break_ms = 450 if is_song_mode else 300
-
-    def join_and_measure(words: List[str]) -> Tuple[float, str]:
-        s = ""
-        for w in words:
-            if s and re.fullmatch(r"[A-Za-z0-9._-]+", s[-1]) and re.fullmatch(r"[A-Za-z0-9._-]+", w[0]):
-                s += " " + w
-            else:
-                s += w
-        vlen = sum(1.0 if "\u4e00" <= c <= "\u9fff" else 0.55 for c in s)
-        return vlen, s
-
+    hard_pause_ms = 550 if is_song_mode else 650
+    soft_pause_ms = 420 if is_song_mode else 380
+    pause_break_ms = hard_pause_ms
     captions: List[dict] = []
-    cur_words = [tokens[0]["word"]]
-    cur_s = tokens[0]["start"]
-    cur_e = tokens[0]["end"]
 
+    def ends_bad_clinger(words: List[dict]) -> bool:
+        if not words or words[-1].get("punct"):
+            return False
+        last_w = words[-1]["word"]
+        if last_w and "\u4e00" <= last_w[-1] <= "\u9fff" and last_w[-1] in _LINE_END_CLINGERS:
+            return True
+        ctx = "".join(w["word"] for w in words[-4:])
+        return ctx.endswith(_LINE_END_BAD_PHRASES)
+
+    def flush(words: List[dict]) -> None:
+        _, txt = join_token_words([w["word"] for w in words])
+        txt = apply_custom_glossary(txt, glossary)
+        last_punct = words[-1].get("punct", "")
+        if last_punct in _STRONG_PUNCT:
+            txt += last_punct
+        entry = {
+            "start": words[0]["start"],
+            "end": words[-1]["end"],
+            "text": txt,
+        }
+        if last_punct in _STRONG_PUNCT:
+            entry["end_punct"] = last_punct
+        captions.append(entry)
+
+    def best_split_index(words: List[dict]) -> int:
+        """行内候选断点（词元结）打分，返回新行首词元下标；无可行断点返回 -1"""
+        interior = _compute_word_interior_breaks(words)
+        pair_interior = _compute_pair_interior_breaks([w["word"] for w in words], max_visual_chars)
+        best_i, best_score = -1, -1e12
+        for i in range(1, len(words)):
+            prev_ctx = "".join(w["word"] for w in words[max(0, i - 4):i])
+            score = _break_score(
+                words[i - 1]["word"],
+                words[i]["word"],
+                words[i]["start"] - words[i - 1]["end"],
+                pause_break_ms,
+                i / len(words),
+                punct_after_prev=words[i - 1].get("punct", ""),
+                in_jieba_word=(i in interior),
+                prev_context=prev_ctx,
+                inside_pair=(i in pair_interior),
+            )
+            if score > best_score:
+                best_i, best_score = i, score
+        return best_i
+
+    cur_words: List[dict] = [tokens[0]]
     for tok in tokens[1:]:
+        cur_e = max(w["end"] for w in cur_words)
         gap = tok["start"] - cur_e
-        vlen, _ = join_and_measure(cur_words + [tok["word"]])
-        if gap >= pause_break_ms or vlen > max_visual_chars:
-            _, line_txt = join_and_measure(cur_words)
-            captions.append({
-                "start": cur_s,
-                "end": cur_e,
-                "text": apply_custom_glossary(line_txt, glossary),
-            })
-            cur_words = [tok["word"]]
-            cur_s = tok["start"]
-            cur_e = tok["end"]
-        else:
-            cur_words.append(tok["word"])
-            cur_e = max(cur_e, tok["end"])
+        cur_vlen = join_token_words([w["word"] for w in cur_words])[0]
+        last_punct = cur_words[-1].get("punct", "")
+
+        if gap >= hard_pause_ms:
+            flush(cur_words)
+            cur_words = [tok]
+            continue
+
+        if last_punct in _STRONG_PUNCT and (cur_vlen >= 4.0 or gap >= 150):
+            flush(cur_words)
+            cur_words = [tok]
+            continue
+
+        if gap >= soft_pause_ms:
+            if (last_punct and cur_vlen >= 3.0) or (cur_vlen >= 6.0 and not ends_bad_clinger(cur_words)):
+                flush(cur_words)
+                cur_words = [tok]
+                continue
+
+        joined_len, _ = join_token_words([w["word"] for w in cur_words] + [tok["word"]])
+        if joined_len <= max_visual_chars:
+            cur_words.append(tok)
+            continue
+
+        # 行宽超限：先并入新词元，再在行内选最优断点切分；切分后仍超限则继续切
+        cur_words.append(tok)
+        while len(cur_words) >= 3 and join_token_words([w["word"] for w in cur_words])[0] > max_visual_chars:
+            k = best_split_index(cur_words)
+            if k <= 0:
+                break
+            flush(cur_words[:k])
+            cur_words = cur_words[k:]
 
     if cur_words:
-        _, line_txt = join_and_measure(cur_words)
-        captions.append({
-            "start": cur_s,
-            "end": cur_e,
-            "text": apply_custom_glossary(line_txt, glossary),
-        })
+        flush(cur_words)
 
+    captions = enforce_caption_hygiene(
+        captions,
+        tokens=tokens,
+        max_visual_chars=max_visual_chars,
+        is_song_mode=is_song_mode,
+        merge_short_lines=True,
+    )
     return smooth_caption_timings(captions, is_song_mode=is_song_mode)
 
 
@@ -766,6 +1567,267 @@ def parse_llm_json_safe(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
+_PAUSE_TAG_RE = re.compile(r"\s*\[\d+(?:\.\d+)?s\]\s*")
+_CJK_COMMA_SPLIT_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s*[,，]\s*(?=[\u4e00-\u9fff])|，")
+
+
+def _split_tokens_into_batches(
+    tokens: List[dict],
+    batch_token_limit: int,
+    is_song_mode: bool = False,
+) -> List[List[dict]]:
+    """
+    智能分批：仅在接近 batch_token_limit 时，在 [65%, 100%] 窗口内挑选
+    句末标点 > 长停顿 > 句内标点 > 最大停顿处切分，避免短停顿把句子腰斩进两批。
+    """
+    if not tokens:
+        return []
+    if len(tokens) <= batch_token_limit:
+        return [tokens]
+
+    long_gap = 1200 if is_song_mode else 1000
+    batches: List[List[dict]] = []
+    start = 0
+    total = len(tokens)
+    while start < total:
+        if total - start <= batch_token_limit:
+            batches.append(tokens[start:])
+            break
+        lo = start + max(1, int(batch_token_limit * 0.65))
+        hi = min(total - 1, start + batch_token_limit)
+        best_i = hi
+        best_score = -1
+        for i in range(lo, hi + 1):
+            gap = max(0, tokens[i]["start"] - tokens[i - 1]["end"])
+            punct = tokens[i - 1].get("punct", "")
+            if punct in _STRONG_PUNCT:
+                score = 10000 + min(gap, 3000)
+            elif gap >= long_gap:
+                score = 5000 + min(gap, 3000)
+            elif punct in _CLAUSE_PUNCT:
+                score = 2500 + min(gap, 2000)
+            else:
+                score = min(gap, 2000)
+            if score >= best_score:
+                best_score = score
+                best_i = i
+        batches.append(tokens[start:best_i])
+        start = best_i
+    return batches
+
+
+def _format_batch_for_llm(batch: List[dict], is_song_mode: bool = False) -> str:
+    """将词元批次格式化为干净可读文本，仅在显著停顿处插入轻量停顿提示 [0.6s]"""
+    pause_hint_ms = 500 if is_song_mode else 450
+    parts: List[str] = []
+    last_char = ""
+    for idx, tok in enumerate(batch):
+        word = tok["word"]
+        if not word:
+            continue
+        if idx > 0:
+            gap = max(0, tok["start"] - batch[idx - 1]["end"])
+            if gap >= pause_hint_ms:
+                parts.append(f" [{gap / 1000:.1f}s] ")
+                last_char = " "
+            elif last_char and _ASCII_CHAR_PATTERN.fullmatch(last_char) and _ASCII_CHAR_PATTERN.fullmatch(word[0]):
+                parts.append(" ")
+                last_char = " "
+        parts.append(word)
+        last_char = word[-1]
+        punct = tok.get("punct", "")
+        if punct:
+            parts.append(punct)
+            last_char = punct[-1]
+    return "".join(parts).strip()
+
+
+def _extract_and_normalize_llm_lines(parsed: dict, max_visual_chars: float) -> List[str]:
+    """解析 LLM 返回的 lines/captions，剥除误回显停顿标记，并拆分残留的行内句号/超长行逗号"""
+    raw_items = parsed.get("lines")
+    if isinstance(raw_items, list):
+        candidates = [str(x) for x in raw_items]
+    else:
+        cap_items = parsed.get("captions")
+        if isinstance(cap_items, list):
+            candidates = [str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in cap_items]
+        else:
+            candidates = []
+
+    out: List[str] = []
+    comma_split_limit = max_visual_chars * 1.35
+
+    for raw_line in candidates:
+        cleaned = _PAUSE_TAG_RE.sub("", raw_line)
+        cleaned = _BOUNDARY_PUNCT_PATTERN.sub("", cleaned).strip()
+        if not cleaned:
+            continue
+
+        # 行内残留中文句号「。」时安全拆分（不碰英文小数点/缩写）
+        if "。" in cleaned:
+            sub_parts = [_BOUNDARY_PUNCT_PATTERN.sub("", p).strip() for p in cleaned.split("。")]
+            sub_parts = [p for p in sub_parts if p]
+            if len(sub_parts) >= 2 and all(_text_vlen(p) >= 2.0 for p in sub_parts):
+                stage_lines = sub_parts
+            else:
+                stage_lines = [cleaned]
+        else:
+            stage_lines = [cleaned]
+
+        for line in stage_lines:
+            if _text_vlen(line) > comma_split_limit:
+                matches = list(_CJK_COMMA_SPLIT_RE.finditer(line))
+                if matches:
+                    def _bracket_depth_at(s: str, pos: int) -> int:
+                        stack: List[str] = []
+                        for ch in s[:pos]:
+                            if ch in _PAIR_MAP:
+                                stack.append(_PAIR_MAP[ch])
+                            elif ch in _CLOSING_PAIRS and stack:
+                                for sp in range(len(stack) - 1, -1, -1):
+                                    if stack[sp] == ch:
+                                        del stack[sp:]
+                                        break
+                        return len(stack)
+
+                    outer_matches = [m for m in matches if _bracket_depth_at(line, m.start()) == 0]
+                    pick_pool = outer_matches if outer_matches else matches
+                    total_v = _text_vlen(line)
+                    best_m = min(pick_pool, key=lambda m: abs(_text_vlen(line[:m.start()]) - total_v / 2))
+                    left = _BOUNDARY_PUNCT_PATTERN.sub("", line[:best_m.start()]).strip()
+                    right = _BOUNDARY_PUNCT_PATTERN.sub("", line[best_m.end():]).strip()
+                    if _text_vlen(left) >= 3.0 and _text_vlen(right) >= 3.0:
+                        out.append(left)
+                        out.append(right)
+                        continue
+            out.append(line)
+
+    return _repair_orphan_brackets(out)
+
+
+def align_lines_to_tokens(
+    lines: List[str],
+    batch_tokens: List[dict],
+    glossary: List[str],
+    is_song_mode: bool = False,
+    has_reference_lyrics: bool = False,
+) -> Optional[List[dict]]:
+    """
+    通过字符级 SequenceMatcher 将大模型断好行的字幕确定性映射回本地词元毫秒时间戳。
+    杜绝模型手算 start_id/end_id 导致的错位、切词与跨句重叠；异常幻觉/截断则返回 None 触发回退。
+    """
+    if not lines or not batch_tokens:
+        return None
+
+    src_chars: List[str] = []
+    src_tok_idx: List[int] = []
+    for t_idx, tok in enumerate(batch_tokens):
+        for ch in _norm_align_chars(tok["word"]):
+            src_chars.append(ch)
+            src_tok_idx.append(t_idx)
+    if not src_chars:
+        return None
+
+    dst_chars: List[str] = []
+    line_spans: List[Tuple[str, str, int, int]] = []
+    for raw_line in lines:
+        cleaned_raw = apply_custom_glossary(_PAUSE_TAG_RE.sub("", raw_line), glossary).strip()
+        tail_ep = cleaned_raw[-1] if (cleaned_raw and cleaned_raw[-1] in _STRONG_PUNCT) else ""
+        txt = _BOUNDARY_PUNCT_PATTERN.sub("", cleaned_raw).strip()
+        if not txt:
+            continue
+        start_c = len(dst_chars)
+        dst_chars.extend(_norm_align_chars(txt))
+        end_c = len(dst_chars)
+        if end_c > start_c:
+            line_spans.append((txt, tail_ep, start_c, end_c))
+    if not dst_chars or not line_spans:
+        return None
+
+    ratio = len(dst_chars) / len(src_chars)
+    lo_r, hi_r = (0.35, 2.2) if (is_song_mode and has_reference_lyrics) else (0.5, 1.8)
+    if not (lo_r <= ratio <= hi_r):
+        return None
+
+    dst_to_src: List[Optional[int]] = [None] * len(dst_chars)
+    equal_count = 0
+    matcher = difflib.SequenceMatcher(None, src_chars, dst_chars, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for k in range(j2 - j1):
+                dst_to_src[j1 + k] = i1 + k
+            equal_count += (j2 - j1)
+        elif tag == "replace" and i2 > i1 and j2 > j1:
+            for k in range(j2 - j1):
+                mapped = i1 + int((k + 0.5) * (i2 - i1) / (j2 - j1))
+                dst_to_src[j1 + k] = max(i1, min(i2 - 1, mapped))
+        # "insert" 保留 None，由相邻锚点线性插值
+
+    match_ratio = equal_count / max(1, min(len(src_chars), len(dst_chars)))
+    min_thresh = 0.15 if is_song_mode else 0.35
+    if match_ratio < min_thresh:
+        return None
+
+    # 对缺失锚点（insert）做单调插值
+    n_dst = len(dst_to_src)
+    n_src = len(src_chars)
+    known = [j for j, v in enumerate(dst_to_src) if v is not None]
+    if not known:
+        return None
+    for j in range(known[0]):
+        dst_to_src[j] = 0
+    for j in range(known[-1] + 1, n_dst):
+        dst_to_src[j] = n_src - 1
+    for a_idx, b_idx in zip(known, known[1:]):
+        if b_idx - a_idx <= 1:
+            continue
+        va = dst_to_src[a_idx]
+        vb = dst_to_src[b_idx]
+        span = b_idx - a_idx
+        for k in range(1, span):
+            dst_to_src[a_idx + k] = va + round((vb - va) * k / span)
+
+    # 严格非递减约束
+    resolved: List[int] = [int(dst_to_src[0] or 0)]
+    for j in range(1, n_dst):
+        val = int(dst_to_src[j] if dst_to_src[j] is not None else resolved[-1])
+        resolved.append(max(resolved[-1], min(n_src - 1, val)))
+
+    captions: List[dict] = []
+    for text, tail_ep, start_c, end_c in line_spans:
+        if start_c >= end_c:
+            continue
+        s_tok_idx = src_tok_idx[resolved[start_c]]
+        e_tok_idx = src_tok_idx[resolved[end_c - 1]]
+        s_ms = batch_tokens[s_tok_idx]["start"]
+        e_ms = max(s_ms + 80, batch_tokens[e_tok_idx]["end"])
+        tok_ep = str(batch_tokens[e_tok_idx].get("punct", "") or "")
+        end_punct = tail_ep or (tok_ep if tok_ep in _STRONG_PUNCT else "")
+
+        if captions and s_ms < captions[-1]["end"]:
+            prev = captions[-1]
+            if prev["start"] < s_ms:
+                prev["end"] = max(prev["start"] + 80, s_ms)
+            else:
+                # 多行映射到同一起始词元：按字数比例切分区间保证单调不重叠
+                win_start = prev["start"]
+                win_end = max(prev["end"], e_ms, win_start + 160)
+                w1 = max(1, len(prev["text"]))
+                w2 = max(1, len(text))
+                mid = win_start + round((win_end - win_start) * w1 / (w1 + w2))
+                mid = max(win_start + 80, min(win_end - 80, mid))
+                prev["end"] = mid
+                s_ms = mid
+                e_ms = max(s_ms + 80, win_end)
+
+        cap_entry = {"start": s_ms, "end": e_ms, "text": text}
+        if end_punct:
+            cap_entry["end_punct"] = end_punct
+        captions.append(cap_entry)
+
+    return captions if captions else None
+
+
 def refine_captions_with_llm(
     tokens: List[dict],
     glossary: List[str],
@@ -778,8 +1840,8 @@ def refine_captions_with_llm(
 ) -> Optional[List[dict]]:
     """
     混合架构核心：
-    - 大模型只负责：1) 结合上下文/参考歌词修正同音错别字；2) 按语义/歌词意群划分 [start_id, end_id]
-    - Python 本地回填：严格使用 tokens[start_id]['start'] 与 tokens[end_id]['end']，保证音画同步
+    - 大模型只读干净连贯文本（含轻量停顿提示 [0.6s]），专注做：1) 同音纠偏/参考歌词对齐；2) 按自然语义意群输出断行列表 {"lines": [...]}
+    - Python 本地回填：通过字符级 SequenceMatcher 确定性映射回 tokens 毫秒起止边界，彻底消除 id 错位并保证音画同步
     """
     if not tokens:
         return []
@@ -811,78 +1873,73 @@ def refine_captions_with_llm(
         batch_token_limit = 700
     else:
         batch_token_limit = 2000 if (is_song_mode and reference_lyrics) else 1500
-    split_gap_ms = 1200 if is_song_mode else 600
 
-    batches: List[List[dict]] = []
-    cur_batch = [tokens[0]]
-    for tok in tokens[1:]:
-        gap = tok["start"] - cur_batch[-1]["end"]
-        if (gap >= split_gap_ms and len(cur_batch) >= 35) or len(cur_batch) >= batch_token_limit:
-            batches.append(cur_batch)
-            cur_batch = [tok]
-        else:
-            cur_batch.append(tok)
-    if cur_batch:
-        batches.append(cur_batch)
+    batches = _split_tokens_into_batches(tokens, batch_token_limit, is_song_mode=is_song_mode)
 
     char_limit = int(max_visual_chars)
-    glossary_note = f"用户指定的专有名词/替换参考：{', '.join(glossary)}。" if glossary else ""
+    glossary_note = f"用户指定的专有名词/替换参考：{', '.join(glossary)}。\n" if glossary else ""
 
     if is_song_mode:
         lyrics_section = (
             f"\n【用户提供的标准参考歌词】\n{reference_lyrics}\n"
-            "请务必以标准参考歌词的用字和分行结构为准，将识别出的词元与对应歌词行对齐替换（修复因吉他伴奏或唱腔导致的同音错字/漏字/多字）。\n"
+            "请务必以标准参考歌词的用字和分行结构为准，将识别文本与对应歌词行对齐替换（修复因吉他伴奏或唱腔导致的同音错字/漏字/多字）。\n"
             if reference_lyrics
             else ""
         )
         system_prompt = (
-            "你是一名专业的音乐 MV 歌词校对与时间轴对齐编辑。你会收到一段带唯一整数 `id` 的歌曲演唱识别词元列表。\n"
+            "你是一名专业的音乐 MV 歌词校对与断行编辑。你会收到一段带停顿提示（如 `[0.8s]`）的歌曲演唱识别文本。\n"
             "请完成以下任务：\n"
-            "1. **按乐句韵律断句**：将同一句歌词的词元合并为一行字幕，优先依据 `gap_before_ms` 乐句停顿与歌词韵律自然断行，"
-            f"单行尽量控制在 {char_limit} 个汉字以内（超长乐句可在语义气口处拆分为两行），不要加句末句号或逗号。\n"
-            "2. **歌词纠偏**：修正伴奏干扰导致的谐音错别字、英文大小写及中英文空格。\n"
+            "1. **按乐句韵律断行**：将同一句歌词合并为一行，优先依据语义韵律与停顿提示自然断行，"
+            f"单行尽量控制在 {char_limit} 个汉字以内（超长乐句可在语义气口处拆为两行），不要加句末句号或逗号。\n"
+            "2. **歌词纠偏**：修正伴奏干扰导致的谐音错别字、英文大小写及中英文空格；忠实保留演唱内容，不要输出 `[0.8s]` 停顿标记。\n"
             f"{glossary_note}{lyrics_section}"
-            "【严格约束】\n"
-            "- 每个字幕条目的 `start_id` 和 `end_id` 必须严格对应输入词元的真实 `id`（`start_id` 对应本句第一个唱出的字，`end_id` 对应本句最后一个拖音结束的字），覆盖全部词元且不重不漏。\n"
-            "- 只输出合法 JSON 对象，格式如下：\n"
-            '{"captions": [{"start_id": 0, "end_id": 6, "text": "校对后的单句歌词"}]}'
+            "【输出格式】\n"
+            "只输出合法 JSON 对象，格式如下：\n"
+            '{"lines": ["校对后的第1句歌词", "校对后的第2句歌词"]}'
         )
     else:
         system_prompt = (
-            "你是一名专业的短视频字幕校对与语义断句编辑。你会收到一段带唯一整数 `id` 的语音识别词元列表。\n"
+            "你是一名专业的短视频口播字幕校对与语义断句编辑。你会收到一段干净的语音识别文本，"
+            "其中 `[0.6s]` 仅代表说话时的停顿时长提示（并非强制换行点，且绝对不要输出任何 `[...s]` 标记）。\n"
             "请完成两项任务：\n"
-            "1. **语义意群断句**：将连续的词元合并为适合屏幕展示的短句，每行中文尽量控制在 "
-            f"{char_limit} 个汉字以内（英文单词按半个汉字宽度估算），严禁在完整词组中间硬劈断句。\n"
-            "2. **同音错别字纠偏**：结合上下文语境修正语音识别产生的同音错字、英文大小写及中英文空格"
-            "（去除句末无意义的逗号/句号，保留问号或感叹号以体现语气）。\n"
-            f"{glossary_note}\n"
-            "【严格约束】\n"
-            "- 每个字幕条目的 `start_id` 和 `end_id` 必须严格对应输入词元的真实 `id`，覆盖全部词元且不重不漏。\n"
-            "- 只输出合法 JSON 对象，格式如下：\n"
-            '{"captions": [{"start_id": 0, "end_id": 6, "text": "纠错断句后的字幕文本"}]}'
+            "1. **同音错别字纠偏**：结合上下文修正语音识别产生的同音错字、书名号、英文大小写与中英文空格，但必须忠实原文、不要增删改写句子内容。\n"
+            f"2. **自然语义断行**：每行中文尽量控制在 {char_limit} 个汉字以内（英文按半个汉字宽度估算，为保持完整意群允许超出 1~2 字），严格遵守以下规则：\n"
+            "   - **规则1（语义完整优先于短停顿）**：不要因为 0.3~0.6s 的换气或强调停顿就拆散完整短语、词语或主谓宾结构。\n"
+            "   - **规则2（严禁跨句粘连）**：前一句结束（语意完整、句号/问号/感叹号或转折处）必须另起一行，绝不能把下一句开头拖到上一行末尾，也不要把两句独立的话拼成一行。\n"
+            "   - **规则3（严禁拆词、拆成对符号与行尾悬空）**：严禁把词语腰斩（如 `正当|年`），严禁拆散成对符号（如 `《当你学会独处` / `》`）或让 `》`/`”`/`）` 落在行首、让 `《`/`“`/`（` 落在行尾，严禁行尾挂着下一句的主语/连词/虚词（如 `的/了/和/都/但/而/那么/首先是/你/我`）。\n"
+            "   - **规则4（标点即换行点）**：行内不要保留句号 `。`，凡是该打句号或明显逗号停顿的地方直接断行；行末去掉逗号/句号，仅保留 `？` `！` 等语气符号。\n"
+            "【正反示例】\n"
+            "❌ `不幸暴亡了。首先是` / `婴儿对老人说`\n"
+            "✅ `不幸暴亡了` / `首先是婴儿对老人说`\n"
+            "❌ `上帝太不公平了，你` / `活了那么久，而我` / `刚出生就去世了`\n"
+            "✅ `上帝太不公平了` / `你活了那么久` / `而我刚出生就去世了`\n"
+            "❌ `而我却死在了正当` / `年`\n"
+            "✅ `而我却死在了正当年`\n"
+            "❌ `那已经逝去的和` / `未曾到来的都` / `不属于你们`\n"
+            "✅ `那已经逝去的和未曾到来的` / `都不属于你们`\n"
+            "❌ `这是周国平《当你学会独处` / `》里面的一则寓言`\n"
+            "✅ `这是周国平《当你学会独处》` / `里面的一则寓言`\n"
+            f"{glossary_note}"
+            "【输出格式】\n"
+            "只输出合法 JSON 对象，格式如下：\n"
+            '{"lines": ["第1行字幕", "第2行字幕"]}'
         )
 
     client = OpenAI(api_key=api_key, base_url=base_url)
-    token_map = {t["id"]: t for t in tokens}
     refined_captions: List[dict] = []
-
+    prev_tail_lines: List[str] = []
 
     task_desc = "歌词对齐与纠偏" if is_song_mode else "语义断句与错字纠偏"
     print(f"🤖 正在调用大模型 ({model_name}) 进行{task_desc}（共 {len(batches)} 批）...")
 
     batch_ok = 0
     for b_idx, batch in enumerate(batches, 1):
-        payload = {
-            "tokens": [
-                {
-                    "id": t["id"],
-                    "word": t["word"],
-                    "gap_before_ms": max(0, t["start"] - token_map[t["id"] - 1]["end"]) if t["id"] > 0 else 0,
-                }
-                for t in batch
-            ]
-        }
-        user_msg = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        body_text = _format_batch_for_llm(batch, is_song_mode=is_song_mode)
+        if b_idx > 1 and prev_tail_lines:
+            prev_tail = "\n".join(prev_tail_lines)
+            user_msg = f"【前文衔接参考（仅作语境理解，不要重复输出）】\n{prev_tail}\n\n【本段待处理语音文本】\n{body_text}"
+        else:
+            user_msg = body_text
         if thinking_endpoint:
             # 思考型端点：请求里提示模型直接输出，压短无谓推理长度
             user_msg += "\n（请直接输出结果 JSON，不要进行冗长推理）"
@@ -944,24 +2001,23 @@ def refine_captions_with_llm(
 
             if parsed is None:
                 raise ValueError(f"第 {b_idx} 批正文持续为空（思考 token 耗尽全部预算档位，可调高 LLM_MAX_TOKENS）")
-            items = parsed.get("captions", [])
-            if not items:
-                raise ValueError(f"第 {b_idx} 批返回 captions 为空")
 
-            batch_min_id = batch[0]["id"]
-            batch_max_id = batch[-1]["id"]
+            lines = _extract_and_normalize_llm_lines(parsed, max_visual_chars=max_visual_chars)
+            if not lines:
+                raise ValueError(f"第 {b_idx} 批返回 lines 为空")
 
-            for cap in items:
-                s_id = max(batch_min_id, min(batch_max_id, int(cap["start_id"])))
-                e_id = max(s_id, min(batch_max_id, int(cap["end_id"])))
-                txt = apply_custom_glossary(str(cap.get("text", "")).strip(), glossary)
-                if not txt:
-                    continue
-                refined_captions.append({
-                    "start": token_map[s_id]["start"],
-                    "end": token_map[e_id]["end"],
-                    "text": txt,
-                })
+            aligned = align_lines_to_tokens(
+                lines,
+                batch,
+                glossary=glossary,
+                is_song_mode=is_song_mode,
+                has_reference_lyrics=bool(reference_lyrics),
+            )
+            if not aligned:
+                raise ValueError(f"第 {b_idx} 批对齐覆盖率不足或返回异常")
+
+            refined_captions.extend(aligned)
+            prev_tail_lines = [c["text"] for c in aligned[-2:]]
             batch_ok += 1
 
         except Exception as e:
@@ -971,6 +2027,8 @@ def refine_captions_with_llm(
                 batch, glossary=glossary, max_visual_chars=max_visual_chars, is_song_mode=is_song_mode,
             )
             refined_captions.extend(local_caps)
+            if local_caps:
+                prev_tail_lines = [c["text"] for c in local_caps[-2:]]
             batch_failed = True
 
         if len(batches) > 1 and not batch_failed:
@@ -983,6 +2041,14 @@ def refine_captions_with_llm(
     if batch_ok < len(batches):
         print(f"ℹ️ 大模型完成 {batch_ok}/{len(batches)} 批，其余批已用本地规则补齐（时间轴仍由本地回填，同步不受影响）")
 
+    # 行卫生化兜底：清理首尾句读、切分超长行；关闭短行强制合并以保护 LLM 语义短句
+    refined_captions = enforce_caption_hygiene(
+        refined_captions,
+        tokens=tokens,
+        max_visual_chars=max_visual_chars,
+        is_song_mode=is_song_mode,
+        merge_short_lines=False,
+    )
     return smooth_caption_timings(refined_captions, is_song_mode=is_song_mode)
 
 
@@ -1031,7 +2097,8 @@ def build_fcpxml_text(
     """生成 Final Cut Pro 标准 1.10 FCPXML 字幕工程文件"""
     total_ms = captions[-1]["end"] + 1000 if captions else 10000
     total_dur_str = ms_to_fcp_rational(total_ms, fps_num, fps_den)
-    frame_dur_str = ms_to_fcp_rational(round(1000.0 * fps_den / fps_num), fps_num, fps_den)
+    g_fd = math.gcd(fps_den, fps_num)
+    frame_dur_str = f"{fps_den // g_fd}/{fps_num // g_fd}s"
 
     fcpxml = ET.Element("fcpxml", version="1.10")
     resources = ET.SubElement(fcpxml, "resources")
@@ -1142,7 +2209,10 @@ def action_generate_subtitles() -> None:
     width, height, fps_num, fps_den = 1920, 1080, 30, 1
     try:
         info = probe_media_streams(media_path)
-        v_streams = [s for s in info.get("streams", []) if s.get("codec_type") == "video"]
+        v_streams = [
+            s for s in info.get("streams", [])
+            if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+        ]
         if v_streams:
             width, height = get_display_dimensions(v_streams[0])
             fps_num, fps_den, _ = parse_fps_fraction(v_streams[0])
@@ -1340,8 +2410,6 @@ def action_extract_subtitles() -> None:
     except subprocess.CalledProcessError as e:
         print(f"❌ 字幕提取失败: {e}")
 
-
-import difflib
 
 # ==============================================================================
 # 功能 5：字幕自动同步校正（VAD 密度互相关粗对齐 + ASR 语义检查点精修）
@@ -1579,6 +2647,7 @@ def get_sub_vad_density(media_path: str) -> np.ndarray:
                 "ffmpeg", "-y", "-threads", "1", "-loglevel", "error",
                 "-i", media_path,
                 "-vn", "-fflags", "+bitexact",
+                "-af", "aresample=16000:async=1:first_pts=0",
                 "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
                 wav_path,
             ],
@@ -1795,6 +2864,7 @@ def sync_asr_checkpoints(
                 "ffmpeg", "-y", "-threads", "1", "-loglevel", "error",
                 "-i", media_path,
                 "-vn", "-fflags", "+bitexact",
+                "-af", "aresample=16000:async=1:first_pts=0",
                 "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
                 wav_path,
             ],
@@ -2408,6 +3478,427 @@ def action_sync_subtitles() -> None:
         _sync_run_reference_mode()
     else:
         _sync_run_asr_mode()
+
+
+# ==============================================================================
+# 功能 6：外录音轨替换（零转码 remux + VAD 声学对齐）
+# ==============================================================================
+
+def _probe_duration_s(path: str) -> float:
+    """探测媒体文件时长（秒），优先 format.duration，缺失时回退各流 duration 的最大值"""
+    probe = probe_media_streams(path)
+    dur = 0.0
+    try:
+        dur = float(probe.get("format", {}).get("duration") or 0.0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur <= 0:
+        for s in probe.get("streams", []):
+            try:
+                dur = max(dur, float(s.get("duration") or 0.0))
+            except (TypeError, ValueError):
+                continue
+    return dur
+
+
+def split_offset_to_io(offset_ms: float) -> Tuple[float, float]:
+    """偏移换算：正值 = 新音频延后播放 (itsoffset)；负值 = 切掉新音频开头 (ss)。返回 (delay_ms, trim_ms)"""
+    if offset_ms > 0:
+        return offset_ms, 0.0
+    if offset_ms < 0:
+        return 0.0, -offset_ms
+    return 0.0, 0.0
+
+
+_WAVE_HOP_MS = 10            # 包络分辨率：10ms/点
+_WAVE_SEARCH_S = 120.0       # 全局互相关搜索窗
+_WAVE_SIM_ADOPT = 0.50       # 采纳阈值：包络峰余弦相似度
+_WAVE_PROMINENCE_ADOPT = 3.0  # 采纳阈值：峰显著度（峰值 / 远背景均值）
+_WAVE_ONSET_AGREE_MS = 100   # onset 起振沿校验一致判定窗口
+
+
+def _decode_16k_mono_samples(media_path: str, workdir: str) -> np.ndarray:
+    """ffmpeg 抽取 16kHz 单声道 PCM 到 wav 后读入 float32 采样（零模型，纯 DSP 前置）"""
+    import wave as wave_mod
+
+    wav_path = os.path.join(workdir, f"dec_{abs(hash(media_path)) % 99999}.wav")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-threads", "1", "-loglevel", "error",
+            "-i", media_path, "-vn", "-fflags", "+bitexact",
+            "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path,
+        ],
+        check=True,
+    )
+    with wave_mod.open(wav_path, "rb") as wf:
+        samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    if os.path.exists(wav_path):
+        os.remove(wav_path)
+    return samples
+
+
+def _voice_energy_envelope(samples: np.ndarray, hop_ms: int = _WAVE_HOP_MS) -> np.ndarray:
+    """
+    语音能量包络（10ms/点）：
+    1. FFT 高通 200Hz 抑制机内麦低频隆隆/手持噪声；
+    2. 短时 RMS -> 取对数 (dB) 压缩动态，抹平远近麦克风的增益差；
+    3. 减均值 + L2 归一化，使互相关峰值可解读为余弦相似度。
+    """
+    sr = 16000
+    n = len(samples)
+    if n < sr // 2:
+        return np.zeros(1, dtype=np.float32)
+
+    spec = np.fft.rfft(samples.astype(np.float64))
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    spec[freqs < 200.0] = 0.0
+    filtered = np.fft.irfft(spec, n)
+
+    frame_len = int(sr * hop_ms / 1000)
+    num_frames = len(filtered) // frame_len
+    if num_frames < 10:
+        return np.zeros(1, dtype=np.float32)
+    frames = filtered[: num_frames * frame_len].reshape(num_frames, frame_len)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    db = 20.0 * np.log10(rms + 1e-6)
+    db -= db.mean()
+    nrm = float(np.linalg.norm(db)) or 1.0
+    return (db / nrm).astype(np.float32)
+
+
+def _onset_curve(env: np.ndarray) -> np.ndarray:
+    """起振沿强度曲线：包络的正导数（能量上升沿），凸显爆破音/辅音起唱等锐利瞬态"""
+    if len(env) < 3:
+        return np.zeros(1, dtype=np.float32)
+    d = np.diff(env.astype(np.float64), prepend=float(env[0]))
+    d = np.where(d > 0, d, 0.0)
+    nrm = float(np.linalg.norm(d)) or 1.0
+    return (d / nrm).astype(np.float32)
+
+
+def _xcorr_offset_ms(
+    ref_env: np.ndarray,
+    new_env: np.ndarray,
+    search_s: float = _WAVE_SEARCH_S,
+    hop_ms: int = _WAVE_HOP_MS,
+) -> Tuple[float, float, List[Tuple[float, float]]]:
+    """
+    FFT 互相关求两包络最优偏移（含抛物线亚帧插值）。
+    约定：返回 offset > 0 = 新音频内容早于参考 -> 应延后播放 (itsoffset)；< 0 = 新音频偏晚 -> 应切头 (ss)。
+    返回 (插值后偏移 ms, 峰余弦相似度, 前3候选偏移列表[(ms, 相似度), ...])。
+    """
+    size = 1
+    while size < len(ref_env) + len(new_env):
+        size <<= 1
+    fa = np.fft.rfft(ref_env.astype(np.float64), size)
+    fb = np.fft.rfft(new_env.astype(np.float64), size)
+    corr = np.fft.irfft(fa * np.conj(fb), size)
+
+    max_lag = int(search_s * 1000 / hop_ms)
+    # 有符号滞后区间 [-max_lag, max_lag] 的 corr 值视图（索引 0 = 滞后 -max_lag）
+    signed = np.concatenate([corr[size - max_lag:], corr[: max_lag + 1]])
+    lags = np.arange(-max_lag, max_lag + 1)
+
+    # 全局最优
+    k = int(np.argmax(signed))
+    peak = float(signed[k])
+
+    # 抛物线亚帧插值（±0.5 帧内）
+    delta = 0.0
+    if 0 < k < len(signed) - 1:
+        ym, y0, yp = float(signed[k - 1]), float(signed[k]), float(signed[k + 1])
+        den = ym - 2.0 * y0 + yp
+        if abs(den) > 1e-12:
+            delta = max(-0.5, min(0.5, 0.5 * (ym - yp) / den))
+    best_offset = (float(lags[k]) + delta) * hop_ms
+
+    # 诊断候选：显著局部极大值，1s 最小间隔去重，取前 3
+    order = np.argsort(signed)[::-1][:200]
+    chosen: List[Tuple[float, float]] = []
+    for oi in order:
+        if signed[oi] <= 0 or len(chosen) >= 3:
+            break
+        lag = int(lags[oi])
+        if any(abs(lag - c[0]) < int(1000 / hop_ms) for c in chosen):
+            continue
+        chosen.append((lag * hop_ms, float(signed[oi])))
+
+    return best_offset, peak, chosen
+
+
+def _drift_check_ms(
+    ref_env: np.ndarray, new_env: np.ndarray, offset_ms: float, seg_s: int = 60,
+) -> Tuple[float, int]:
+    """
+    漂移体检：比较全片偏移在头/尾两个 60s 窗口的局部残差。
+    返回 (尾窗偏移 - 头窗偏移, 成功窗口数)；差值 > 150ms 提示存在播放速率差。
+    """
+    frames_per_seg = int(seg_s * 1000 / _WAVE_HOP_MS)
+    off_frames = int(round(offset_ms / _WAVE_HOP_MS))
+    usable = min(len(ref_env), len(new_env) + off_frames)
+    if usable < frames_per_seg:
+        return 0.0, 0
+    # 头窗参考帧 t 映射到新音频 t-off，需 t-off >= 0；尾窗不得超出新音频可用范围
+    head_start = max(0, off_frames)
+    tail_start = usable - frames_per_seg
+    if tail_start < head_start + frames_per_seg:
+        starts = [head_start] if head_start + frames_per_seg <= usable else []
+    else:
+        starts = [head_start, tail_start]
+    offsets: List[float] = []
+    for start in starts:
+        n_start = start - off_frames
+        if n_start < 0 or n_start + frames_per_seg > len(new_env):
+            continue
+        b, _, _ = _xcorr_offset_ms(
+            ref_env[start : start + frames_per_seg], new_env[n_start : n_start + frames_per_seg], search_s=15.0,
+        )
+        offsets.append(b)
+    if len(offsets) == 2:
+        return offsets[1] - offsets[0], 2
+    return 0.0, len(offsets)
+
+
+def _waveform_align_offset(video_path: str, audio_path: str) -> dict:
+    """
+    声学波形包络匹配对齐（零模型、纯 DSP）：
+    1. 双路解码 16kHz -> 语音能量包络（对数 dB，归一化）互相关求全局偏移；
+    2. onset 起振沿曲线二次互相关交叉验证；
+    3. 头/尾窗口漂移体检检测播放速率差；
+    4. 无论置信高低都返回偏移与前 3 候选，采纳与否交由调用方结合阈值判断。
+    """
+    print("⏳ 正在解码双路音频并计算能量包络（无需语音模型）...")
+    with tempfile.TemporaryDirectory(prefix="toolbox_wavematch_") as tmpdir:
+        cam_samples = _decode_16k_mono_samples(video_path, tmpdir)
+        new_samples = _decode_16k_mono_samples(audio_path, tmpdir)
+
+    cam_env = _voice_energy_envelope(cam_samples)
+    new_env = _voice_energy_envelope(new_samples)
+    cam_onset = _onset_curve(cam_env)
+    new_onset = _onset_curve(new_env)
+
+    print("⏳ 正在互相关搜索偏移 (±120s)...")
+    b_ms, peak, candidates = _xcorr_offset_ms(cam_env, new_env, search_s=_WAVE_SEARCH_S)
+    onset_ms, onset_peak, _ = _xcorr_offset_ms(cam_onset, new_onset, search_s=_WAVE_SEARCH_S)
+
+    # 显著度：峰值相对 ±15s 远背景环带（剔除 ±2s 近邻）均值之比
+    size = 1
+    while size < len(cam_env) + len(new_env):
+        size <<= 1
+    fa = np.fft.rfft(cam_env.astype(np.float64), size)
+    fb = np.fft.rfft(new_env.astype(np.float64), size)
+    corr = np.fft.irfft(fa * np.conj(fb), size)
+    k_idx = int(round(b_ms / _WAVE_HOP_MS)) % size
+    win_bg, win_excl = 1500, 200
+    bg_idx = list(range(max(0, k_idx - win_bg), max(0, k_idx - win_excl))) + \
+             list(range(min(size, k_idx + win_excl + 1), min(size, k_idx + win_bg)))
+    bg_mean = float(np.mean(np.abs(corr[bg_idx]))) if bg_idx else 0.0
+    prominence = peak / bg_mean if bg_mean > 1e-9 else 99.0
+
+    drift_ms, drift_wins = _drift_check_ms(cam_env, new_env, b_ms)
+
+    return {
+        "offset_ms": b_ms,
+        "sim": peak,
+        "prominence": prominence,
+        "candidates": candidates,
+        "onset_offset_ms": onset_ms,
+        "onset_sim": onset_peak,
+        "onset_agree": abs(onset_ms - b_ms) < _WAVE_ONSET_AGREE_MS,
+        "drift_ms": drift_ms,
+        "drift_windows": drift_wins,
+    }
+
+
+def build_replace_audio_cmd(
+    video_path: str,
+    audio_path: str,
+    out_path: str,
+    delay_ms: float = 0.0,
+    trim_ms: float = 0.0,
+    cut_to_video: bool = True,
+    reencode_audio: bool = False,
+) -> List[str]:
+    """
+    构建音轨替换 ffmpeg 命令：
+    - 视频流原样直拷（零重编码、时间戳不动，天然音画同步）；
+    - 新音频按需延后 (-itsoffset) 或切头 (-ss) 后直拷（AAC→MP4 免转码），非 AAC 自动转码兜底；
+    - cut_to_video 时以 -shortest 在视频结束处截断较长音频。
+    """
+    cmd = ["ffmpeg", "-y", "-threads", "1", "-loglevel", "error", "-i", video_path]
+    if trim_ms > 0:
+        cmd += ["-ss", f"{trim_ms / 1000.0:.3f}"]
+    elif delay_ms > 0:
+        cmd += ["-itsoffset", f"{delay_ms / 1000.0:.3f}"]
+    cmd += ["-i", audio_path]
+    cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
+    if reencode_audio:
+        cmd += ["-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-c:a", "copy"]
+    if cut_to_video:
+        cmd += ["-shortest"]
+    cmd += ["-movflags", "+faststart", out_path]
+    return cmd
+
+
+@register_action("6", "音轨替换", "用外录 AAC/M4A 音频替换视频原声（零转码 remux + 声学波形自动对齐）")
+def action_replace_audio() -> None:
+    print("\n" + "-" * 55)
+    print("🎬 【6. 外录音轨替换 (视频原声 -> 新音频)】")
+
+    video_path = prompt_file_path("👉 请拖入或输入视频文件路径 (mp4)")
+    if not video_path:
+        return
+    audio_path = prompt_file_path("👉 请拖入或输入新音频文件路径 (AAC / M4A)")
+    if not audio_path:
+        return
+
+    # ---- 媒体探测 ----
+    v_info = probe_media_streams(video_path)
+    v_streams = [s for s in v_info.get("streams", []) if s.get("codec_type") == "video"]
+    v_audios = [s for s in v_info.get("streams", []) if s.get("codec_type") == "audio"]
+    if not v_streams:
+        print("❌ 视频文件中未找到视频轨。")
+        return
+    a_info = probe_media_streams(audio_path)
+    a_streams = [s for s in a_info.get("streams", []) if s.get("codec_type") == "audio"]
+    if not a_streams:
+        print("❌ 音频文件中未找到音轨。")
+        return
+
+    video_dur = _probe_duration_s(video_path)
+    audio_dur = _probe_duration_s(audio_path)
+    audio_codec = (a_streams[0].get("codec_name") or "").lower()
+    # 非 AAC 源无法直拷进 MP4：自动转码兜底（用户确认源为 AAC 时恒走直拷快速路径）
+    reencode_audio = audio_codec != "aac"
+    if reencode_audio:
+        print(f"⚠️ 新音频编码为 {audio_codec or '未知'}（非 AAC），将自动转为 AAC 192k 后封装。")
+
+    print(f"\n📊 视频时长 {video_dur:.1f}s（原声轨 {len(v_audios)} 条，将被替换丢弃） | 新音频时长 {audio_dur:.1f}s")
+
+    # ---- 对齐方式 ----
+    has_ref = bool(v_audios)
+    print("\n🎯 请选择音画对齐方式：")
+    print("  [1] 自动声学波形对齐（能量包络互相关，无需模型，用相机原声做参考）"
+          if has_ref else "  [1] 自动声学波形对齐（不可用：视频无原声轨，无法做参考对齐）")
+    print("  [2] 手动输入偏移（秒，正值=新音频延后播放，负值=切掉新音频开头）")
+    print("  [3] 直接从头对齐（偏移 0）")
+    default_choice = "1" if has_ref else "2"
+    align_choice = input(f"👉 请输入编号 [1-3] (默认 {default_choice}): ").strip() or default_choice
+
+    offset_ms = 0.0
+    if align_choice == "1":
+        if not has_ref:
+            print("⚠️ 视频无原声轨，自动对齐不可用，请改用手动偏移。")
+            align_choice = "2"
+        else:
+            offset_ms = None
+            try:
+                result = _waveform_align_offset(video_path, audio_path)
+            except Exception as e:
+                print(f"⚠️ 自动对齐失败: {e}")
+                result = None
+
+            if result:
+                b_ms = result["offset_ms"]
+                sim, prom = result["sim"], result["prominence"]
+                onset_off = result["onset_offset_ms"]
+                if result["drift_windows"] == 2 and abs(result["drift_ms"]) > 150:
+                    print(f"   ⚠️ 漂移体检：头/尾 60s 窗局部偏移差 {result['drift_ms'] / 1000.0:+.2f}s，"
+                          "两路可能存在播放速率差，长片中部或有累积偏差，建议人工复核")
+                if abs(b_ms) < 60:
+                    b_ms = 0.0 if sim >= _WAVE_SIM_ADOPT else b_ms
+                    print(f"   ✓ 包络峰相似度 {sim:.2f} (显著度 {prom:.1f})，|偏移| < 60ms，视为天然对齐")
+                    offset_ms = 0.0 if sim >= _WAVE_SIM_ADOPT else None
+                elif sim >= _WAVE_SIM_ADOPT and prom >= _WAVE_PROMINENCE_ADOPT and result["onset_agree"]:
+                    direction = "新音频内容早于画面，应延后播放" if b_ms > 0 else "新音频内容晚于画面，应切掉开头"
+                    print(f"   ✓ 检测到偏移 {b_ms / 1000.0:+.2f}s（包络相似度 {sim:.2f}，显著度 {prom:.1f}）：{direction}")
+                    print(f"   ✓ onset 起振沿校验一致（差异 {abs(onset_off - b_ms):.0f}ms）——高置信")
+                    offset_ms = b_ms
+                elif sim >= _WAVE_SIM_ADOPT and prom >= _WAVE_PROMINENCE_ADOPT:
+                    direction = "新音频内容早于画面，应延后播放" if b_ms > 0 else "新音频内容晚于画面，应切掉开头"
+                    print(f"   ◐ 检测到偏移 {b_ms / 1000.0:+.2f}s（包络相似度 {sim:.2f}，显著度 {prom:.1f}）：{direction}")
+                    print(f"   ⚠️ onset 起振沿校验偏差 {abs(onset_off - b_ms):.0f}ms（起振沿偏好 {onset_off / 1000.0:+.2f}s），建议核对")
+                    offset_ms = b_ms
+                else:
+                    print(f"   ◌ 包络峰值置信不高（相似度 {sim:.2f}，显著度 {prom:.1f}），候选偏移如下：")
+
+                if offset_ms is not None:
+                    if not prompt_yes_no(f"是否采用偏移 {offset_ms / 1000.0:+.2f}s？", default=True):
+                        offset_ms = None
+                else:
+                    # 低置信兜底：不硬拒绝，列出候选偏移供选择或自定义
+                    cands = result["candidates"]
+                    for i, (c_ms, c_sim) in enumerate(cands, 1):
+                        print(f"      [{i}] {c_ms / 1000.0:+.2f}s（相似度 {c_sim:.2f}）")
+                    print("      [0] 忽略候选，改用手动输入偏移")
+                    raw = input("👉 请选择候选编号，或直接输入偏移秒数（可带负号）: ").strip()
+                    picked_val = None
+                    if raw.isdigit():
+                        ci = int(raw)
+                        if 1 <= ci <= len(cands):
+                            picked_val = cands[ci - 1][0]
+                    elif raw:
+                        try:
+                            picked_val = round(float(raw) * 1000)
+                        except ValueError:
+                            picked_val = None
+                    if picked_val is not None:
+                        offset_ms = picked_val
+                        if abs(offset_ms) < 60:
+                            offset_ms = 0.0
+
+            if offset_ms is None:
+                align_choice = "2"
+
+    if align_choice == "2" and offset_ms is None:
+        raw = input("👉 请输入偏移（秒，可带负号，直接回车 = 0）: ").strip()
+        try:
+            offset_ms = round(float(raw) * 1000)
+        except ValueError:
+            print("⚠️ 输入无法解析，按偏移 0 处理。")
+            offset_ms = 0.0
+
+    delay_ms, trim_ms = split_offset_to_io(offset_ms)
+    if delay_ms > 0:
+        print(f"⏩ 新音频将延后 {delay_ms / 1000.0:.2f}s 播放 (-itsoffset)")
+    elif trim_ms > 0:
+        print(f"✂️ 新音频将从开头切掉 {trim_ms / 1000.0:.2f}s (-ss)")
+
+    # ---- 时长协调 ----
+    effective_audio_dur = audio_dur + delay_ms / 1000.0 - trim_ms / 1000.0
+    cut_to_video = True
+    if effective_audio_dur > video_dur + 0.05:
+        print(f"\n⏱️ 替换后音频 ({effective_audio_dur:.1f}s) 比视频 ({video_dur:.1f}s) 长：")
+        print("  [1] 在视频结束处截断音频（默认）")
+        print("  [2] 保留音频播完（视频结束后画面定格在末帧）")
+        cut_to_video = (input("👉 请输入编号 [1-2] (默认 1): ").strip() or "1") != "2"
+    elif effective_audio_dur < video_dur - 0.05:
+        print(f"\nℹ️ 替换后音频 ({effective_audio_dur:.1f}s) 比视频 ({video_dur:.1f}s) 短：结尾将自然保留为静音。")
+
+    # ---- 执行替换 ----
+    base_dir = os.path.dirname(video_path)
+    stem = os.path.splitext(os.path.basename(video_path))[0]
+    out_path = os.path.join(base_dir, f"{stem}_replaced_audio.mp4")
+
+    cmd = build_replace_audio_cmd(
+        video_path=video_path,
+        audio_path=audio_path,
+        out_path=out_path,
+        delay_ms=delay_ms,
+        trim_ms=trim_ms,
+        cut_to_video=cut_to_video,
+        reencode_audio=reencode_audio,
+    )
+    print(f"\n🚀 正在执行音轨替换（视频流直拷，{'音频转码 AAC' if reencode_audio else '音频流直拷'}）...")
+    try:
+        subprocess.run(cmd, check=True)
+        out_dur = _probe_duration_s(out_path)
+        print(f"\n🎉 替换完成：{out_path}（时长 {out_dur:.1f}s）")
+        print("   ✅ 视频流未重编码，画质与原片一致；音画按所选偏移对齐。")
+    except subprocess.CalledProcessError as e:
+        print(f"❌ ffmpeg 执行失败（退出码 {e.returncode}），未生成输出文件。")
 
 
 # ==============================================================================
